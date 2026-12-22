@@ -32,6 +32,15 @@ public struct ClaudeAgentOptions: Sendable {
     /// for calls already allowed by ``allowedTools``, the permission mode or
     /// settings rules; a PreToolUse hook sees every call.
     public var canUseTool: CanUseTool?
+    /// Sends ``canUseTool`` the tool calls that auto mode cannot check, with
+    /// ``ToolPermissionContext/autoModeUnchecked`` set, instead of refusing
+    /// them. This happens where auto mode's safety check is unavailable, such
+    /// as behind a gateway that drops it.
+    ///
+    /// Only for a ``canUseTool`` that a person answers: one that allows
+    /// everything would run those calls with no check. Needs Claude Code
+    /// 2.1.339 or later; older versions keep refusing the calls.
+    public var asksWhenAutoModeCannotCheck = false
     /// Hooks by event; each event's matchers run concurrently.
     public var hooks: [HookEvent: [HookMatcher]] = [:]
     /// Maps a tool name the model may emit to another tool (`["Bash": "mcp__workspace__bash"]`).
@@ -73,6 +82,11 @@ public struct ClaudeAgentOptions: Sendable {
     /// Continues the most recent conversation in ``cwd``.
     public var continueConversation = false
     /// A session id to resume.
+    ///
+    /// When a hook deferred the session's last tool call, the CLI reruns that
+    /// call on resume. Set `extraArgs["await-initialize"] = .some(nil)` (Claude
+    /// Code 2.1.261 or later; older versions exit on it) so that the CLI
+    /// registers this session's hooks before the rerun.
     public var resume: String?
     /// The new session's id (a UUID).
     public var sessionId: String?
@@ -112,6 +126,10 @@ public struct ClaudeAgentOptions: Sendable {
     public var cliPath: String?
     /// Variables set in the CLI's environment, over the inherited ones.
     public var env: [String: String] = [:]
+    /// Your app's identifier (e.g. `my-app/1.0.0`), sent on requests to the
+    /// API. Sets `CLAUDE_AGENT_SDK_CLIENT_APP`, over a value in ``env``. It
+    /// must be valid in an HTTP header: a character above U+00FF stops every request.
+    public var clientApp: String?
     /// Drops inherited `CLAUDE*` and `ANTHROPIC_*` variables (except
     /// `CLAUDE_CONFIG_DIR`) before ``env`` is applied. A process started from
     /// inside a Claude Code session inherits that session's variables, which
@@ -125,7 +143,16 @@ public struct ClaudeAgentOptions: Sendable {
     public var managedSettings: JSONValue?
     /// The trusted checkout ``cwd`` is a worktree of.
     public var projectConfigRoot: String?
-    /// Bash sandboxing; merged into ``settings`` as its `sandbox` key.
+    /// Bash sandboxing, merged key by key over the `sandbox` block of
+    /// ``settings`` (or of `extraArgs["settings"]` when ``settings`` is nil).
+    ///
+    /// A value set here replaces the settings' one, except that the lists
+    /// `filesystem.denyRead`, `filesystem.denyWrite`, `network.deniedDomains`,
+    /// `credentials.files` and `credentials.envVars` are combined. The
+    /// settings' `filesystem.disabled` and proxy ports are dropped where they
+    /// would defeat limits set here. A settings file is read on this machine,
+    /// relative to ``cwd``; one that cannot be loaded fails the connection
+    /// with a ``CLIConnectionError``.
     public var sandbox: SandboxSettings?
     public var plugins: [SdkPluginConfig] = []
     /// Skills for the main session; also allows the Skill tool and, when
@@ -146,6 +173,22 @@ public struct ClaudeAgentOptions: Sendable {
     public var verbatimPrompts = false
     /// Emits a predicted next prompt after each turn.
     public var promptSuggestions = false
+    /// Makes ``ClaudeSDKClient/receiveResponse()`` read past a result while
+    /// background subagents are still running, through the turns Claude runs
+    /// when they finish, until the CLI reports that it is idle. Such a
+    /// response can hold several ``ResultMessage``s. Without this it stops at
+    /// the first one, and disconnecting then loses the subagents' work.
+    ///
+    /// The wait also ends when you send another prompt after the answer to
+    /// yours has arrived. It has no time limit while a background subagent or
+    /// workflow runs; anything else that keeps the CLI busy between turns
+    /// ends it after `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (from ``env`` or
+    /// the process environment; 10 minutes by default, 0 for no limit).
+    /// Background shell commands are not waited for.
+    ///
+    /// Every prompt is then sent with a `uuid`, to match results to prompts.
+    /// Needs Claude Code 2.1.284 or later; ``query(prompt:options:transport:)`` ignores it.
+    public var waitsForBackgroundAgents = false
     /// Periodic progress summaries for running subagents.
     public var agentProgressSummaries = false
     /// Declares a per-task stop control, so an interrupt spares background tasks.

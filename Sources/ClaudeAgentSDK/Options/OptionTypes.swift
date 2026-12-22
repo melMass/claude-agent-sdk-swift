@@ -224,11 +224,16 @@ public struct SandboxNetworkConfig: Sendable, Hashable {
     public var allowMachLookup: [String]?
     public var httpProxyPort: Int?
     public var socksProxyPort: Int?
+    /// Denies hosts outside ``allowedDomains`` instead of asking.
+    public var strictAllowlist: Bool?
+    /// Experimental: lets the sandbox's proxy see HTTPS request bodies.
+    public var tlsTerminate: SandboxTLSTerminateConfig?
 
     public init(
         allowedDomains: [String]? = nil, deniedDomains: [String]? = nil, allowManagedDomainsOnly: Bool? = nil,
         allowUnixSockets: [String]? = nil, allowAllUnixSockets: Bool? = nil, allowLocalBinding: Bool? = nil,
-        allowMachLookup: [String]? = nil, httpProxyPort: Int? = nil, socksProxyPort: Int? = nil
+        allowMachLookup: [String]? = nil, httpProxyPort: Int? = nil, socksProxyPort: Int? = nil,
+        strictAllowlist: Bool? = nil, tlsTerminate: SandboxTLSTerminateConfig? = nil
     ) {
         self.allowedDomains = allowedDomains
         self.deniedDomains = deniedDomains
@@ -239,6 +244,8 @@ public struct SandboxNetworkConfig: Sendable, Hashable {
         self.allowMachLookup = allowMachLookup
         self.httpProxyPort = httpProxyPort
         self.socksProxyPort = socksProxyPort
+        self.strictAllowlist = strictAllowlist
+        self.tlsTerminate = tlsTerminate
     }
 
     var json: JSONValue {
@@ -252,6 +259,8 @@ public struct SandboxNetworkConfig: Sendable, Hashable {
         object.set("allowMachLookup", allowMachLookup.map(JSONValue.init))
         object.set("httpProxyPort", httpProxyPort.map(JSONValue.int))
         object.set("socksProxyPort", socksProxyPort.map(JSONValue.int))
+        object.set("strictAllowlist", strictAllowlist.map(JSONValue.bool))
+        object.set("tlsTerminate", tlsTerminate?.json)
         return .object(object)
     }
 }
@@ -268,18 +277,33 @@ public struct SandboxSettings: Sendable, Hashable {
     /// Lets a command opt out of the sandbox with `dangerouslyDisableSandbox`.
     public var allowUnsandboxedCommands: Bool?
     public var network: SandboxNetworkConfig?
-    /// Violations to ignore: `file` paths and `network` hosts.
-    public var ignoreViolations: (file: [String]?, network: [String]?)?
+    /// Violations to leave unreported (they are still blocked): a command
+    /// pattern to strings of the violation's text, e.g. `["*": ["/etc/hosts"]]`.
+    /// Both match as plain substrings; the pattern `*` matches every command.
+    public var ignoreViolations: [String: [String]]?
     /// A weaker sandbox for unprivileged Docker environments (Linux).
     public var enableWeakerNestedSandbox: Bool?
+    /// Fails at startup when the sandbox cannot start, instead of running commands unsandboxed with a warning.
+    public var failIfUnavailable: Bool?
+    public var filesystem: SandboxFilesystemConfig?
+    /// Credential files and environment variables to hide from sandboxed commands.
+    public var credentials: SandboxCredentialsConfig?
+    /// Allows access to the trustd service, which some tools need to check
+    /// certificates through a custom proxy (macOS). Reduces security.
+    public var enableWeakerNetworkIsolation: Bool?
+    /// Lets sandboxed commands send Apple Events, and so launch apps outside the sandbox (macOS).
+    public var allowAppleEvents: Bool?
+    public var ripgrep: SandboxRipgrepConfig?
     /// Other sandbox settings, passed through as given.
     public var extra: [String: JSONValue]
 
     public init(
         enabled: Bool? = nil, autoAllowBashIfSandboxed: Bool? = nil, excludedCommands: [String]? = nil,
         allowUnsandboxedCommands: Bool? = nil, network: SandboxNetworkConfig? = nil,
-        ignoreViolations: (file: [String]?, network: [String]?)? = nil, enableWeakerNestedSandbox: Bool? = nil,
-        extra: [String: JSONValue] = [:]
+        ignoreViolations: [String: [String]]? = nil, enableWeakerNestedSandbox: Bool? = nil,
+        failIfUnavailable: Bool? = nil, filesystem: SandboxFilesystemConfig? = nil,
+        credentials: SandboxCredentialsConfig? = nil, enableWeakerNetworkIsolation: Bool? = nil,
+        allowAppleEvents: Bool? = nil, ripgrep: SandboxRipgrepConfig? = nil, extra: [String: JSONValue] = [:]
     ) {
         self.enabled = enabled
         self.autoAllowBashIfSandboxed = autoAllowBashIfSandboxed
@@ -288,11 +312,14 @@ public struct SandboxSettings: Sendable, Hashable {
         self.network = network
         self.ignoreViolations = ignoreViolations
         self.enableWeakerNestedSandbox = enableWeakerNestedSandbox
+        self.failIfUnavailable = failIfUnavailable
+        self.filesystem = filesystem
+        self.credentials = credentials
+        self.enableWeakerNetworkIsolation = enableWeakerNetworkIsolation
+        self.allowAppleEvents = allowAppleEvents
+        self.ripgrep = ripgrep
         self.extra = extra
     }
-
-    public static func == (lhs: SandboxSettings, rhs: SandboxSettings) -> Bool { lhs.json == rhs.json }
-    public func hash(into hasher: inout Hasher) { hasher.combine(json) }
 
     /// The `sandbox` settings object.
     public var json: JSONValue {
@@ -302,13 +329,14 @@ public struct SandboxSettings: Sendable, Hashable {
         object.set("excludedCommands", excludedCommands.map(JSONValue.init))
         object.set("allowUnsandboxedCommands", allowUnsandboxedCommands.map(JSONValue.bool))
         object.set("network", network?.json)
-        if let ignoreViolations {
-            var ignore: [String: JSONValue] = [:]
-            ignore.set("file", ignoreViolations.file.map(JSONValue.init))
-            ignore.set("network", ignoreViolations.network.map(JSONValue.init))
-            object["ignoreViolations"] = .object(ignore)
-        }
+        object.set("ignoreViolations", ignoreViolations.map { .object($0.mapValues { JSONValue($0) }) })
         object.set("enableWeakerNestedSandbox", enableWeakerNestedSandbox.map(JSONValue.bool))
+        object.set("failIfUnavailable", failIfUnavailable.map(JSONValue.bool))
+        object.set("filesystem", filesystem?.json)
+        object.set("credentials", credentials?.json)
+        object.set("enableWeakerNetworkIsolation", enableWeakerNetworkIsolation.map(JSONValue.bool))
+        object.set("allowAppleEvents", allowAppleEvents.map(JSONValue.bool))
+        object.set("ripgrep", ripgrep?.json)
         return .object(object)
     }
 }

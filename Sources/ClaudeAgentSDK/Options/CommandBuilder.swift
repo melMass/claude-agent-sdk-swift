@@ -51,10 +51,14 @@ extension ClaudeAgentOptions {
 
     /// The `--settings` value: the settings as given, or, with ``sandbox``,
     /// one JSON object holding both.
-    func settingsArgument() -> String? {
+    ///
+    /// Settings that cannot be loaded throw: launching without them would drop
+    /// the caller's permission rules and hooks.
+    func settingsArgument() throws -> String? {
         guard let sandbox else {
             switch settings {
-            case let .path(path)?: return path
+            // A dash-leading value can only be a path; `./` names the same file and does not parse as a flag.
+            case let .path(path)?: return path.hasPrefix("-") ? "./" + path : path
             case let .inline(value)?: return value.jsonString
             case nil: return nil
             }
@@ -62,19 +66,38 @@ extension ClaudeAgentOptions {
         var object: [String: JSONValue] = [:]
         switch settings {
         case let .inline(value)?:
-            object = value.object ?? [:]
+            guard let given = value.object else { throw CLIConnectionError("Failed to load settings: not a JSON object") }
+            object = given
         case let .path(path)?:
-            let text = path.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.hasPrefix("{"), text.hasSuffix("}"), let parsed = try? JSONValue.parse(text) {
-                object = parsed.object ?? [:]
-            } else if let data = FileManager.default.contents(atPath: text), let parsed = try? JSONValue.parse(data) {
-                object = parsed.object ?? [:]
-            }
+            object = try loadSettings(path)
         case nil:
-            break
+            if let given = extraArgs["settings"] ?? nil { object = try loadSettings(given) }
         }
-        object["sandbox"] = sandbox.json
+        object["sandbox"] = SandboxMerge.merge(settings: object["sandbox"], option: sandbox.json)
         return JSONValue.object(object).jsonString
+    }
+
+    /// Settings given as a file path (relative to ``cwd``, as the CLI reads it) or as JSON text.
+    private func loadSettings(_ given: String) throws -> [String: JSONValue] {
+        let text = given.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsed: JSONValue
+        do {
+            if text.hasPrefix("{"), text.hasSuffix("}") {
+                parsed = try JSONValue.parse(text)
+            } else {
+                let base = URL(fileURLWithPath: cwd ?? FileManager.default.currentDirectoryPath, isDirectory: true)
+                var data = try Data(contentsOf: URL(fileURLWithPath: text, relativeTo: base))
+                let byteOrderMark = Data([0xEF, 0xBB, 0xBF])
+                if data.starts(with: byteOrderMark) { data = Data(data.dropFirst(byteOrderMark.count)) }
+                parsed = try JSONValue.parse(data)
+            }
+        } catch {
+            // Text with a brace is probably malformed JSON, which can hold secrets: it is not quoted.
+            throw CLIConnectionError(
+                text.contains("{") ? "Failed to load settings: invalid JSON" : "Failed to load settings from \(text): \(errorText(error))")
+        }
+        guard let object = parsed.object else { throw CLIConnectionError("Failed to load settings: not a JSON object") }
+        return object
     }
 
     /// The `--mcp-config` value, when there are servers.
@@ -88,46 +111,50 @@ extension ClaudeAgentOptions {
     /// The CLI's arguments after the executable, in the Python SDK's order,
     /// with `--input-format stream-json` last. With ``canUseTool`` set,
     /// permission prompts come back over the control protocol (`stdio`).
-    func cliArguments() -> [String] {
+    ///
+    /// Values are bound to their flag as `--flag=value`, so that a value
+    /// starting with a dash cannot parse as a flag of its own. `--settings`,
+    /// `--mcp-config`, `--managed-settings` and ``extraArgs`` use two
+    /// arguments: older CLIs ignore `--settings=…`, and the CLI refuses the
+    /// `=` form for flags declared without a value.
+    func cliArguments() throws -> [String] {
         var arguments = ["--output-format", "stream-json", "--verbose"]
 
         switch systemPrompt {
-        case nil: arguments += ["--system-prompt", ""]
-        case let .text(text)?: arguments += ["--system-prompt", text]
-        case let .file(path)?: arguments += ["--system-prompt-file", path]
-        case let .custom(prompt, _)?: arguments += ["--system-prompt", prompt]
-        case let .preset(append, _, _)?: if let append { arguments += ["--append-system-prompt", append] }
+        case nil: arguments.append("--system-prompt=")
+        case let .text(text)?: arguments.append("--system-prompt=\(text)")
+        case let .file(path)?: arguments.append("--system-prompt-file=\(path)")
+        case let .custom(prompt, _)?: arguments.append("--system-prompt=\(prompt)")
+        case let .preset(append, _, _)?: if let append { arguments.append("--append-system-prompt=\(append)") }
         }
 
         switch tools {
-        case let .list(names)?: arguments += ["--tools", names.joined(separator: ",")]
-        case .claudeCode?: arguments += ["--tools", "default"]
+        case let .list(names)?: arguments.append("--tools=\(names.joined(separator: ","))")
+        case .claudeCode?: arguments.append("--tools=default")
         case nil: break
         }
 
         let (allowed, sources) = effectiveToolsAndSources
-        if !allowed.isEmpty { arguments += ["--allowedTools", allowed.joined(separator: ",")] }
-        if let maxTurns, maxTurns != 0 { arguments += ["--max-turns", String(maxTurns)] }
-        if let maxBudgetUsd { arguments += ["--max-budget-usd", Self.number(maxBudgetUsd)] }
-        if !disallowedTools.isEmpty { arguments += ["--disallowedTools", disallowedTools.joined(separator: ",")] }
-        if let taskBudget { arguments += ["--task-budget", String(taskBudget)] }
-        if let model { arguments += ["--model", model] }
-        if let fallbackModel { arguments += ["--fallback-model", fallbackModel] }
-        if !betas.isEmpty { arguments += ["--betas", betas.joined(separator: ",")] }
+        if !allowed.isEmpty { arguments.append("--allowedTools=\(allowed.joined(separator: ","))") }
+        if let maxTurns, maxTurns != 0 { arguments.append("--max-turns=\(maxTurns)") }
+        if let maxBudgetUsd { arguments.append("--max-budget-usd=\(Self.number(maxBudgetUsd))") }
+        if !disallowedTools.isEmpty { arguments.append("--disallowedTools=\(disallowedTools.joined(separator: ","))") }
+        if let taskBudget { arguments.append("--task-budget=\(taskBudget)") }
+        if let model { arguments.append("--model=\(model)") }
+        if let fallbackModel { arguments.append("--fallback-model=\(fallbackModel)") }
+        if !betas.isEmpty { arguments.append("--betas=\(betas.joined(separator: ","))") }
         if canUseTool != nil {
-            arguments += ["--permission-prompt-tool", "stdio"]
+            arguments.append("--permission-prompt-tool=stdio")
         } else if let permissionPromptToolName {
-            arguments += ["--permission-prompt-tool", permissionPromptToolName]
+            arguments.append("--permission-prompt-tool=\(permissionPromptToolName)")
         }
-        if let permissionMode { arguments += ["--permission-mode", permissionMode.rawValue] }
+        if let permissionMode { arguments.append("--permission-mode=\(permissionMode.rawValue)") }
         if continueConversation { arguments.append("--continue") }
-        // The `=` form binds the value to its flag: the CLI declares these with
-        // an optional value, so a dash-leading value would otherwise parse as a flag.
         if let resume { arguments.append("--resume=\(resume)") }
         if let sessionId { arguments.append("--session-id=\(sessionId)") }
-        if let settings = settingsArgument() { arguments += ["--settings", settings] }
-        for directory in addDirs { arguments += ["--add-dir", directory] }
-        if let mcpConfig = mcpConfigArgument() { arguments += ["--mcp-config", mcpConfig] }
+        if let settings = try settingsArgument() { arguments += ["--settings", settings] }
+        for directory in addDirs { arguments.append("--add-dir=\(directory)") }
+        if let mcpConfig = mcpConfigArgument() { arguments += Self.flagAndValue("--mcp-config", mcpConfig) }
         if includePartialMessages { arguments.append("--include-partial-messages") }
         if includeHookEvents { arguments.append("--include-hook-events") }
         if strictMcpConfig { arguments.append("--strict-mcp-config") }
@@ -136,45 +163,51 @@ extension ClaudeAgentOptions {
         if let resumeDropsTurn { arguments.append("--resume-drops-turn=\(resumeDropsTurn)") }
         if let sources { arguments.append("--setting-sources=\(sources.map(\.rawValue).joined(separator: ","))") }
         for plugin in plugins {
-            arguments += [plugin.skipMcpDiscovery ? "--plugin-dir-no-mcp" : "--plugin-dir", plugin.path]
+            arguments.append("\(plugin.skipMcpDiscovery ? "--plugin-dir-no-mcp" : "--plugin-dir")=\(plugin.path)")
         }
         for (flag, value) in extraArgs.sorted(by: { $0.key < $1.key }) {
-            if let value {
-                // A dash-leading value in two tokens would parse as a separate flag.
-                if value.hasPrefix("-") { arguments.append("--\(flag)=\(value)") } else { arguments += ["--\(flag)", value] }
-            } else {
-                arguments.append("--\(flag)")
-            }
+            // Already merged by settingsArgument(); the CLI reads only the last `--settings`.
+            if flag == "settings", sandbox != nil { continue }
+            if let value { arguments += Self.flagAndValue("--\(flag)", value) } else { arguments.append("--\(flag)") }
         }
 
         if let thinking {
             switch thinking {
             case let .adaptive(display):
-                arguments += ["--thinking", "adaptive"]
-                if let display { arguments += ["--thinking-display", display.rawValue] }
+                arguments.append("--thinking=adaptive")
+                if let display { arguments.append("--thinking-display=\(display.rawValue)") }
             case let .enabled(budget, display):
-                arguments += ["--max-thinking-tokens", String(budget)]
-                if let display { arguments += ["--thinking-display", display.rawValue] }
+                arguments.append("--max-thinking-tokens=\(budget)")
+                if let display { arguments.append("--thinking-display=\(display.rawValue)") }
             case .disabled:
-                arguments += ["--thinking", "disabled"]
+                arguments.append("--thinking=disabled")
             }
         } else if let maxThinkingTokens {
-            arguments += ["--max-thinking-tokens", String(maxThinkingTokens)]
+            arguments.append("--max-thinking-tokens=\(maxThinkingTokens)")
         }
-        if let effort { arguments += ["--effort", effort.rawValue] }
-        if case let .jsonSchema(schema)? = outputFormat { arguments += ["--json-schema", schema.jsonString] }
+        if let effort { arguments.append("--effort=\(effort.rawValue)") }
+        if case let .jsonSchema(schema)? = outputFormat { arguments.append("--json-schema=\(schema.jsonString)") }
 
         // Options the TypeScript SDK has and the Python SDK lacks.
-        if let agent { arguments += ["--agent", agent] }
+        if let agent { arguments += Self.flagAndValue("--agent", agent) }
         if allowDangerouslySkipPermissions { arguments.append("--allow-dangerously-skip-permissions") }
-        if let permissionPrompts { arguments += ["--permission-prompts", permissionPrompts] }
+        if let permissionPrompts { arguments += Self.flagAndValue("--permission-prompts", permissionPrompts) }
         if !persistSession { arguments.append("--no-session-persistence") }
-        if let debugFile { arguments += ["--debug-file", debugFile] } else if debug { arguments.append("--debug") }
-        if let projectConfigRoot { arguments += ["--project-config-root", projectConfigRoot] }
+        if let debugFile {
+            arguments += Self.flagAndValue("--debug-file", debugFile)
+        } else if debug {
+            arguments.append("--debug")
+        }
+        if let projectConfigRoot { arguments += Self.flagAndValue("--project-config-root", projectConfigRoot) }
         if let managedSettings { arguments += ["--managed-settings", managedSettings.jsonString] }
 
         arguments += ["--input-format", "stream-json"]
         return arguments
+    }
+
+    /// Two arguments, or `--flag=value` when the value starts with a dash and would parse as a flag.
+    private static func flagAndValue(_ flag: String, _ value: String) -> [String] {
+        value.hasPrefix("-") ? ["\(flag)=\(value)"] : [flag, value]
     }
 
     /// The CLI's environment: `base` without `CLAUDECODE` (so the child does
@@ -188,6 +221,9 @@ extension ClaudeAgentOptions {
         }
         environment["CLAUDE_CODE_ENTRYPOINT"] = "sdk-swift"
         environment.merge(env) { _, given in given }
+        // A label an outer SDK session derived names that session's app, not this one.
+        environment["CLAUDE_AGENT_SDK_DERIVED_CLIENT_APP"] = nil
+        if let clientApp { environment["CLAUDE_AGENT_SDK_CLIENT_APP"] = clientApp }
         environment["CLAUDE_AGENT_SDK_VERSION"] = claudeAgentSDKVersion
         // Session-state frames tell the SDK when a run is over (see QueryEngine);
         // they are marked `sdk_host_only` and hidden from callers.
@@ -215,6 +251,7 @@ extension ClaudeAgentOptions {
         // `all` and no option are the same on the wire: no filter.
         if case let .only(names)? = skills { fields["skills"] = JSONValue(names) }
         if forwardSubagentText { fields["forwardSubagentText"] = true }
+        if asksWhenAutoModeCannotCheck { fields["askWhenAutoModeCannotCheck"] = true }
         fields.set("title", title.map(JSONValue.string))
         fields.set("planModeInstructions", planModeInstructions.map(JSONValue.string))
         if !toolAliases.isEmpty { fields["toolAliases"] = .object(toolAliases.mapValues(JSONValue.string)) }
