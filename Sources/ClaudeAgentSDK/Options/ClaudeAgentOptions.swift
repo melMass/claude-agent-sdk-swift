@@ -99,6 +99,20 @@ public struct ClaudeAgentOptions: Sendable {
     public var resumeDropsTurn: String?
     /// False keeps the session off disk: it cannot be resumed afterwards.
     public var persistSession = true
+    /// Keeps a copy of the session's transcripts in a store of yours, and
+    /// resumes from it: ``resume`` and ``continueConversation`` read the
+    /// session from the store into a temporary config directory, for machines
+    /// that do not have the local file. With ``continueConversation`` the
+    /// store decides which session is the latest, and has to conform to
+    /// ``SessionStoreListing``.
+    ///
+    /// Not combinable with ``enableFileCheckpointing``, whose backups stay on
+    /// this machine, nor with ``persistSession`` off. With a transport of your
+    /// own, transcripts are mirrored but nothing is restored.
+    public var sessionStore: SessionStore?
+    public var sessionStoreFlush: SessionStoreFlushMode = .batched
+    /// The longest each read of ``sessionStore`` may take when resuming.
+    public var sessionStoreLoadTimeout: Duration = .seconds(60)
     /// A title for a new session.
     public var title: String?
     /// Backs up files before edits so ``Query/rewindFiles(userMessageId:dryRun:)`` can restore them.
@@ -108,6 +122,10 @@ public struct ClaudeAgentOptions: Sendable {
 
     /// MCP servers by key; the model sees their tools as `mcp__<key>__<tool>`.
     public var mcpServers: [String: McpServerConfig] = [:]
+    /// How the ``mcpServers`` that the CLI runs or connects to reach it.
+    /// ``OptionDelivery/initialize`` keeps their `env` and `headers` off the
+    /// command line, and needs Claude Code 2.1.326 or later.
+    public var mcpServersDelivery: OptionDelivery = .commandLine
     /// An MCP config file path or JSON string, passed to `--mcp-config` as
     /// given when ``mcpServers`` is empty.
     public var mcpConfig: String?
@@ -139,6 +157,10 @@ public struct ClaudeAgentOptions: Sendable {
     public var settingSources: [SettingSource]?
     /// Extra settings layered over the files.
     public var settings: SettingsValue?
+    /// How inline ``settings``, merged with ``sandbox``, reach the CLI. A
+    /// settings file without ``sandbox`` always goes by its path.
+    /// ``OptionDelivery/initialize`` needs Claude Code 2.1.327 or later.
+    public var settingsDelivery: OptionDelivery = .commandLine
     /// Policy-tier settings from the host application.
     public var managedSettings: JSONValue?
     /// The trusted checkout ``cwd`` is a worktree of.
@@ -149,8 +171,9 @@ public struct ClaudeAgentOptions: Sendable {
     /// A value set here replaces the settings' one, except that the lists
     /// `filesystem.denyRead`, `filesystem.denyWrite`, `network.deniedDomains`,
     /// `credentials.files` and `credentials.envVars` are combined. The
-    /// settings' `filesystem.disabled` and proxy ports are dropped where they
-    /// would defeat limits set here. A settings file is read on this machine,
+    /// settings' `filesystem.disabled`, proxy ports, and `filesystem.allowRead`
+    /// paths inside a `denyRead` set here are dropped where they would defeat
+    /// limits set here. A settings file is read on this machine,
     /// relative to ``cwd``; one that cannot be loaded fails the connection
     /// with a ``CLIConnectionError``.
     public var sandbox: SandboxSettings?

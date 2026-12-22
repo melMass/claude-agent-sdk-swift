@@ -24,6 +24,21 @@ enum SandboxMerge {
             merged["filesystem"]?["disabled"] = nil
         }
 
+        // A path the option denies stays denied, whatever the settings read again inside it.
+        if let denied = option["filesystem"]?["denyRead"]?.array?.compactMap(\.string), option["filesystem"]?["allowRead"] == nil,
+           let allowed = merged["filesystem"]?["allowRead"]?.array
+        {
+            merged["filesystem"]?["allowRead"] = .array(allowed.filter { entry in
+                entry.string.map { path in !denied.contains { reopens(path, $0) } } ?? true
+            })
+        }
+        // Of two entries for one credential, the one that denies it counts.
+        for (list, name) in [("files", "path"), ("envVars", "name")] {
+            guard let entries = merged["credentials"]?[list]?.array else { continue }
+            let denied = Set(entries.filter { $0["mode"] == "deny" }.compactMap { $0[name]?.string })
+            merged["credentials"]?[list] = .array(entries.filter { $0["mode"] == "deny" || !denied.contains($0[name]?.string ?? "") })
+        }
+
         // Traffic sent to the settings' own proxy would skip the option's domain lists.
         if let network = option["network"], network["allowedDomains"] != nil
             || network["deniedDomains"]?.array?.isEmpty == false || network["strictAllowlist"]?.bool == true
@@ -31,6 +46,25 @@ enum SandboxMerge {
             for port in ["httpProxyPort", "socksProxyPort"] where network[port] == nil { merged["network"]?[port] = nil }
         }
         return .object(merged)
+    }
+
+    /// Whether reading `allowed` would reach into `denied`. A path with a
+    /// wildcard counts as the folder before it, which may also hold the denied path.
+    private static func reopens(_ allowed: String, _ denied: String) -> Bool {
+        func folder(_ path: String) -> (path: String, hasWildcard: Bool) {
+            var path = path.hasSuffix("/**") ? String(path.dropLast(3)) : path
+            var hasWildcard = false
+            if let wildcard = path.firstIndex(where: { "*?[{".contains($0) }) {
+                hasWildcard = true
+                path = path[..<wildcard].lastIndex(of: "/").map { String(path[..<$0]) } ?? ""
+            }
+            if path == "~" || path.hasPrefix("~/") { path = NSHomeDirectory() + path.dropFirst() }
+            return (path.isEmpty ? "/" : URL(fileURLWithPath: path).standardizedFileURL.path, hasWildcard)
+        }
+        func contains(_ outer: String, _ inner: String) -> Bool { inner == outer || inner.hasPrefix(outer == "/" ? "/" : outer + "/") }
+        let (inner, isPattern) = folder(allowed)
+        let outer = folder(denied).path
+        return contains(outer, inner) || (isPattern && contains(inner, outer))
     }
 
     private static func mergeObjects(

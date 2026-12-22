@@ -52,7 +52,7 @@ public final class ClaudeSDKClient: Sendable {
         if state.withLock({ $0 }) != nil { await disconnect() }
         try options.validate()
         let engine = QueryEngine(
-            transport: customTransport ?? SubprocessCLITransport(options: options), options: options,
+            transport: customTransport ?? localTransport(options), options: options,
             readsUntilIdle: options.waitsForBackgroundAgents)
         let query = Query(engine: engine)
         state.withLock { $0 = query }

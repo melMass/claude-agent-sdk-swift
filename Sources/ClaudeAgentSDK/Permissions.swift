@@ -164,6 +164,10 @@ public struct ToolPermissionContext: Sendable {
     /// Allowing it covers this call only; the CLI drops any `updatedPermissions`.
     /// See ``ClaudeAgentOptions/asksWhenAutoModeCannotCheck``.
     public var autoModeUnchecked: Bool
+    /// One stray keystroke must not approve this call: do not preselect the approving choice.
+    public var defaultsToNo: Bool
+    /// Claude does not wait for the answer.
+    public var isNonBlocking: Bool
     /// The control request's id.
     public var requestId: String
     /// The whole request as the CLI sent it.
@@ -182,6 +186,8 @@ public struct ToolPermissionContext: Sendable {
             mcpServer = (name, server["source"]?.string ?? "")
         }
         autoModeUnchecked = request["auto_mode_unchecked"]?.bool == true
+        defaultsToNo = request["default_to_no"]?.bool == true
+        isNonBlocking = request["non_blocking"]?.bool == true
         self.requestId = requestId
         raw = request
     }

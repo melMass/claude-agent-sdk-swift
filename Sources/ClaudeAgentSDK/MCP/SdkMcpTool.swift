@@ -219,12 +219,31 @@ public struct SdkMcpServer: Sendable {
     public let name: String
     public let version: String
     public let tools: [SdkMcpTool]
+    /// Permission policies by tool name; other tools follow the session's rules.
+    public let toolPolicies: [String: ToolPermissionPolicy]
 
-    public init(name: String, version: String = "1.0.0", tools: [SdkMcpTool] = []) {
+    public init(
+        name: String, version: String = "1.0.0", tools: [SdkMcpTool] = [], toolPolicies: [String: ToolPermissionPolicy] = [:]
+    ) {
         self.name = name
         self.version = version
         self.tools = tools
+        self.toolPolicies = toolPolicies
     }
+
+    /// The `tools` of the server's config: its policies, nil without any.
+    var policyJSON: JSONValue? {
+        toolPolicies.isEmpty ? nil : .array(toolPolicies.sorted { $0.key < $1.key }.map {
+            ["name": .string($0.key), "permission_policy": .string($0.value.rawValue)]
+        })
+    }
+}
+
+/// How the calls of one tool of an in-process server are approved.
+public enum ToolPermissionPolicy: String, Sendable, Hashable {
+    /// Every call is asked about, even where ``ClaudeAgentOptions/allowedTools`` or a rule allows the tool.
+    case alwaysAsk = "always_ask"
+    case alwaysDeny = "always_deny"
 }
 
 /// Creates an in-process MCP server config for ``ClaudeAgentOptions/mcpServers``.
@@ -235,6 +254,8 @@ public struct SdkMcpServer: Sendable {
 /// options.mcpServers = ["calc": calculator]
 /// options.allowedTools = ["mcp__calc__add"]
 /// ```
-public func createSdkMcpServer(name: String, version: String = "1.0.0", tools: [SdkMcpTool] = []) -> McpServerConfig {
-    .sdk(SdkMcpServer(name: name, version: version, tools: tools))
+public func createSdkMcpServer(
+    name: String, version: String = "1.0.0", tools: [SdkMcpTool] = [], toolPolicies: [String: ToolPermissionPolicy] = [:]
+) -> McpServerConfig {
+    .sdk(SdkMcpServer(name: name, version: version, tools: tools, toolPolicies: toolPolicies))
 }

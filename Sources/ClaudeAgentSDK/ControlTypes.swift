@@ -146,6 +146,8 @@ public struct RewindFilesResult: Sendable, Hashable {
     public var filesChanged: [String]
     public var insertions: Int?
     public var deletions: Int?
+    /// How many files were left alone because backing them up had failed.
+    public var skippedForFailedBackup: Int?
     public var raw: JSONValue
 
     init(json: JSONValue) {
@@ -154,6 +156,7 @@ public struct RewindFilesResult: Sendable, Hashable {
         filesChanged = json["filesChanged"]?.array?.compactMap(\.string) ?? []
         insertions = json["insertions"]?.int
         deletions = json["deletions"]?.int
+        skippedForFailedBackup = json["skippedForFailedBackup"]?.int
         raw = json
     }
 }

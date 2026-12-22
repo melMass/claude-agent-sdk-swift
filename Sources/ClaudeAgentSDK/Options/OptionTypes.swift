@@ -93,6 +93,14 @@ public enum SettingsValue: Sendable, Hashable {
     case inline(JSONValue)
 }
 
+/// How an option that can hold secrets reaches the CLI.
+public enum OptionDelivery: Sendable, Hashable {
+    /// As a flag: works with every CLI, but other users of the machine can read it.
+    case commandLine
+    /// Over the CLI's input, in the `initialize` request. An older CLI fails to start.
+    case initialize
+}
+
 /// A plugin to load.
 public struct SdkPluginConfig: Sendable, Hashable {
     /// A local plugin directory.
@@ -107,6 +115,12 @@ public struct SdkPluginConfig: Sendable, Hashable {
 
     /// A local plugin directory.
     public static func local(_ path: String) -> SdkPluginConfig { SdkPluginConfig(path: path) }
+
+    var json: JSONValue {
+        var object: [String: JSONValue] = ["type": "local", "path": .string(path)]
+        if skipMcpDiscovery { object["skipMcpDiscovery"] = true }
+        return .object(object)
+    }
 }
 
 /// An MCP server the session can use.
@@ -117,7 +131,7 @@ public enum McpServerConfig: Sendable {
     case sse(url: String, headers: [String: String] = [:])
     /// A remote server over streamable HTTP.
     case http(url: String, headers: [String: String] = [:])
-    /// A server living in this process (see ``createSdkMcpServer(name:version:tools:)``).
+    /// A server living in this process (see ``createSdkMcpServer(name:version:tools:toolPolicies:)``).
     case sdk(SdkMcpServer)
     /// Any other server configuration, passed to the CLI as given.
     case json(JSONValue)
@@ -139,7 +153,9 @@ public enum McpServerConfig: Sendable {
             if !headers.isEmpty { object["headers"] = .object(headers.mapValues(JSONValue.string)) }
             return .object(object)
         case let .sdk(server):
-            return ["type": "sdk", "name": .string(server.name)]
+            var object: [String: JSONValue] = ["type": "sdk", "name": .string(server.name)]
+            object.set("tools", server.policyJSON)
+            return .object(object)
         case let .json(value):
             return value
         }

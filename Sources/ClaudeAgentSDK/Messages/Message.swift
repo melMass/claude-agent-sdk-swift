@@ -171,6 +171,12 @@ public struct SystemMessage: Sendable {
         ["hook_started", "hook_progress", "hook_response"].contains(subtype) ? HookEventMessage(data: data) : nil
     }
 
+    /// What ``ClaudeAgentOptions/sessionStore`` did not take, for a `mirror_error` message of this SDK.
+    public var mirrorError: MirrorError? {
+        guard subtype == "mirror_error" else { return nil }
+        return MirrorError(key: data["key"].flatMap { try? $0.decode() }, error: data["error"]?.string ?? "")
+    }
+
     /// The session's state for a `session_state_changed` message: `running`, `idle` or `requires_action`.
     public var sessionState: String? { subtype == "session_state_changed" ? data["state"]?.string : nil }
 }
@@ -270,6 +276,10 @@ public struct ModelUsage: Sendable, Hashable {
     public var outputTokens: Int
     public var cacheReadInputTokens: Int
     public var cacheCreationInputTokens: Int
+    /// The part of ``cacheCreationInputTokens`` cached for 5 minutes, when reported.
+    public var cacheCreationEphemeral5mInputTokens: Int?
+    /// The part of ``cacheCreationInputTokens`` cached for an hour, when reported.
+    public var cacheCreationEphemeral1hInputTokens: Int?
     public var webSearchRequests: Int
     public var costUSD: Double
     public var contextWindow: Int
@@ -281,6 +291,8 @@ public struct ModelUsage: Sendable, Hashable {
         outputTokens = json["outputTokens"]?.int ?? 0
         cacheReadInputTokens = json["cacheReadInputTokens"]?.int ?? 0
         cacheCreationInputTokens = json["cacheCreationInputTokens"]?.int ?? 0
+        cacheCreationEphemeral5mInputTokens = json["cacheCreationEphemeral5mInputTokens"]?.int
+        cacheCreationEphemeral1hInputTokens = json["cacheCreationEphemeral1hInputTokens"]?.int
         webSearchRequests = json["webSearchRequests"]?.int ?? 0
         costUSD = json["costUSD"]?.double ?? 0
         contextWindow = json["contextWindow"]?.int ?? 0
@@ -315,6 +327,9 @@ public struct ResultMessage: Sendable {
     public var uuid: String?
     /// Why the loop ended: `completed`, `max_turns`, `aborted_streaming`, `aborted_tools`, …
     public var terminalReason: String?
+    /// When the claude.ai login in use ends for good and someone has to sign
+    /// in again, as estimated at sign-in; nil for other credentials.
+    public var credentialExpiresAt: Date?
     /// The origin of the message that started the turn; nil or `human` for
     /// your own prompts. A prompt sent while the CLI runs a turn of its own
     /// can be answered inside that turn, whose origin the result then carries:
@@ -351,6 +366,7 @@ public struct ResultMessage: Sendable {
         apiErrorStatus = json["api_error_status"]?.int
         uuid = json["uuid"]?.string
         terminalReason = json["terminal_reason"]?.string
+        credentialExpiresAt = json["credential_expires_at"]?.string.flatMap(parseDate)
         origin = json["origin"]?.nonNull
         userMessageUuid = json["user_message_uuid"]?.string
         userMessageUuids = json["user_message_uuids"]?.array?.compactMap(\.string)

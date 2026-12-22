@@ -17,6 +17,38 @@ extension ClaudeAgentOptions {
         if !supportedDialogKinds.isEmpty, onUserDialog == nil {
             throw InvalidOptionsError("supportedDialogKinds requires an onUserDialog callback.")
         }
+        if settingsInInitialize, sandbox == nil, extraArgs.keys.contains("settings") {
+            throw InvalidOptionsError("settingsDelivery .initialize cannot be combined with settings in extraArgs.")
+        }
+        if let sessionStore {
+            if enableFileCheckpointing {
+                throw InvalidOptionsError("sessionStore cannot be combined with enableFileCheckpointing: checkpoints stay on this machine.")
+            }
+            if !persistSession {
+                throw InvalidOptionsError("sessionStore needs persistSession: it mirrors what the CLI writes locally.")
+            }
+            if continueConversation, resume == nil, !(sessionStore is SessionStoreListing) {
+                throw InvalidOptionsError("continueConversation needs a sessionStore that conforms to SessionStoreListing.")
+            }
+        }
+    }
+
+    /// Whether the settings go in the `initialize` request: they do when asked
+    /// to, except for a plain settings file, which goes by its path.
+    var settingsInInitialize: Bool {
+        guard settingsDelivery == .initialize else { return false }
+        if sandbox != nil { return true }
+        switch settings {
+        case .inline?: return true
+        case let .path(text)?: return text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{")
+        case nil: return false
+        }
+    }
+
+    /// The `mcpServers` that go in the `initialize` request: all but those of this process.
+    var mcpServersInInitialize: [String: JSONValue] {
+        guard mcpServersDelivery == .initialize else { return [:] }
+        return mcpServers.filter { if case .sdk = $0.value { false } else { true } }.mapValues(\.cliJSON)
     }
 
     /// A skill name must ride safely inside a `Skill(name)` rule, which the CLI
@@ -102,10 +134,10 @@ extension ClaudeAgentOptions {
 
     /// The `--mcp-config` value, when there are servers.
     func mcpConfigArgument() -> String? {
-        if !mcpServers.isEmpty {
-            return JSONValue.object(["mcpServers": .object(mcpServers.mapValues(\.cliJSON))]).jsonString
-        }
-        return mcpConfig
+        guard !mcpServers.isEmpty else { return mcpConfig }
+        let elsewhere = mcpServersInInitialize
+        let servers = mcpServers.filter { elsewhere[$0.key] == nil }.mapValues(\.cliJSON)
+        return servers.isEmpty ? nil : JSONValue.object(["mcpServers": .object(servers)]).jsonString
     }
 
     /// The CLI's arguments after the executable, in the Python SDK's order,
@@ -149,10 +181,18 @@ extension ClaudeAgentOptions {
             arguments.append("--permission-prompt-tool=\(permissionPromptToolName)")
         }
         if let permissionMode { arguments.append("--permission-mode=\(permissionMode.rawValue)") }
-        if continueConversation { arguments.append("--continue") }
+        // A store decides what to continue: by now that is ``resume``, or a new
+        // session rather than a local one the store never saw.
+        if continueConversation, sessionStore == nil { arguments.append("--continue") }
+        if sessionStore != nil { arguments.append("--session-mirror") }
         if let resume { arguments.append("--resume=\(resume)") }
         if let sessionId { arguments.append("--session-id=\(sessionId)") }
-        if let settings = try settingsArgument() { arguments += ["--settings", settings] }
+        // Built either way, so that settings that do not load fail before the CLI starts.
+        let settings = try settingsArgument()
+        if settingsInInitialize { arguments.append("--initialize-fields=settings") } else if let settings { arguments += ["--settings", settings] }
+        if settingsInInitialize || !mcpServersInInitialize.isEmpty, !extraArgs.keys.contains("await-initialize") {
+            arguments.append("--await-initialize")
+        }
         for directory in addDirs { arguments.append("--add-dir=\(directory)") }
         if let mcpConfig = mcpConfigArgument() { arguments += Self.flagAndValue("--mcp-config", mcpConfig) }
         if includePartialMessages { arguments.append("--include-partial-messages") }
@@ -236,8 +276,18 @@ extension ClaudeAgentOptions {
     }
 
     /// The fields of the `initialize` control request other than hooks.
-    func initializeFields() -> [String: JSONValue] {
+    func initializeFields() throws -> [String: JSONValue] {
         var fields: [String: JSONValue] = [:]
+        if settingsInInitialize, let settings = try settingsArgument() { fields["settings"] = try JSONValue.parse(settings) }
+        if !mcpServersInInitialize.isEmpty { fields["mcpServers"] = .object(mcpServersInInitialize) }
+        let policies = mcpServers.compactMapValues { config -> JSONValue? in
+            guard case let .sdk(server) = config else { return nil }
+            return server.policyJSON.map { ["tools": $0] }
+        }
+        if !policies.isEmpty {
+            fields["sdkMcpServers"] = JSONValue(policies.keys.sorted())
+            fields["sdkMcpServerConfigs"] = .object(policies)
+        }
         if !agents.isEmpty { fields["agents"] = .object(agents.mapValues(\.json)) }
         switch systemPrompt {
         case let .preset(_, excludeDynamicSections, snapshot)?:

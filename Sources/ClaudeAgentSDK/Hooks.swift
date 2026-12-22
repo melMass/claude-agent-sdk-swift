@@ -42,15 +42,19 @@ public struct HookEvent: RawRepresentable, Hashable, Sendable, ExpressibleByStri
     public static let fileChanged: HookEvent = "FileChanged"
     public static let directoryAdded: HookEvent = "DirectoryAdded"
     public static let messageDisplay: HookEvent = "MessageDisplay"
+    /// A turn was stopped before it ended.
+    public static let interrupt: HookEvent = "Interrupt"
+    /// A skill is about to run a shell command written in it.
+    public static let preSkillShellCommand: HookEvent = "PreSkillShellCommand"
 
     /// Every event Claude Code documents, in its lifecycle order.
     public static let allCases: [HookEvent] = [
         .preToolUse, .postToolUse, .postToolUseFailure, .postToolBatch, .notification, .userPromptSubmit,
-        .userPromptExpansion, .sessionStart, .sessionEnd, .stop, .stopFailure, .subagentStart, .subagentStop,
+        .userPromptExpansion, .sessionStart, .sessionEnd, .stop, .stopFailure, .interrupt, .subagentStart, .subagentStop,
         .preCompact, .postCompact, .preModelSwitch, .postModelSwitch, .permissionRequest, .permissionDenied,
         .setup, .teammateIdle, .taskCreated, .taskCompleted, .elicitation, .elicitationResult, .configChange,
         .worktreeCreate, .worktreeRemove, .instructionsLoaded, .cwdChanged, .fileChanged, .directoryAdded,
-        .messageDisplay,
+        .messageDisplay, .preSkillShellCommand,
     ]
 }
 
@@ -98,6 +102,13 @@ public struct HookInput: Sendable {
     public var stopHookActive: Bool? { raw["stop_hook_active"]?.bool }
     public var lastAssistantMessage: String? { raw["last_assistant_message"]?.string }
     public var agentTranscriptPath: String? { raw["agent_transcript_path"]?.string }
+    /// The model in use, the subagent's own inside one.
+    public var model: String? { raw["model"]?.string }
+    /// The size of that model's context window, in tokens.
+    public var contextWindowSize: Int? { raw["context_window"]?["context_window_size"]?.int }
+    /// The images and documents sent with a prompt (UserPromptSubmit): `type`,
+    /// `media_type` and, for an image, the `file_path` of a saved copy.
+    public var attachments: [JSONValue] { raw["attachments"]?.array ?? [] }
     /// Background work in flight (Stop, SubagentStop): `id`, `type`, `status`,
     /// `description` and, by type, `command`, `agent_type`, `server`, `tool` or `name`.
     public var backgroundTasks: [JSONValue] { raw["background_tasks"]?.array ?? [] }
@@ -114,10 +125,10 @@ public struct HookInput: Sendable {
     public var title: String? { raw["title"]?.string }
     public var notificationType: String? { raw["notification_type"]?.string }
 
-    // SessionStart / SessionEnd
-    /// SessionStart: `startup`, `resume`, `clear` or `compact`.
+    // SessionStart / SessionEnd / Interrupt
+    /// SessionStart: `startup`, `resume`, `clear` or `compact`. Interrupt: who stopped the turn, `user`, `session` or `system`.
     public var source: String? { raw["source"]?.string }
-    /// SessionEnd: why the session ended.
+    /// SessionEnd: why the session ended. Interrupt: `stop`, `permission_denied`, `rewind` or `other`.
     public var reason: String? { raw["reason"]?.string }
 }
 
@@ -177,6 +188,8 @@ public enum HookSpecificOutput: Sendable, Hashable {
     case worktreeCreate(worktreePath: String)
     /// Text shown in place of the message; the stored message and what the model sees stay as they are.
     case messageDisplay(displayContent: String? = nil)
+    /// Keeps a skill's shell command from running (any decision but `allow`).
+    case preSkillShellCommand(permissionDecision: HookPermissionDecision? = nil, permissionDecisionReason: String? = nil)
     /// Any other event's output, given as the whole `hookSpecificOutput` object.
     case custom(JSONValue)
 
@@ -260,6 +273,10 @@ public enum HookSpecificOutput: Sendable, Hashable {
         case let .messageDisplay(displayContent):
             event("MessageDisplay")
             object.set("displayContent", displayContent.map(JSONValue.string))
+        case let .preSkillShellCommand(decision, reason):
+            event("PreSkillShellCommand")
+            object.set("permissionDecision", decision.map { .string($0.rawValue) })
+            object.set("permissionDecisionReason", reason.map(JSONValue.string))
         case let .custom(value):
             return value
         }
