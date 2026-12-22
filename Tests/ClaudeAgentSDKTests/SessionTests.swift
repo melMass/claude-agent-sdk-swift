@@ -54,6 +54,61 @@ private func entry(_ type: String, _ uuid: String, parent: String?, _ content: J
         #expect(name.count > 200)
     }
 
+    /// A folder with the same 200-character prefix belongs to a long path
+    /// only if a session in it records that path.
+    @Test func longPathsMatchAFolderOnlyByTheirRecordedPath() throws {
+        let fixture = try SessionFixture()
+        defer { fixture.remove() }
+        let config = fixture.config.path
+        let shared = "/" + String(repeating: "x", count: 220)
+        let folder = fixture.config.appendingPathComponent("projects/\(SessionFiles.sanitize(shared + "/one").prefix(200))-otherhash")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let transcript = folder.appendingPathComponent("\(Self.a).jsonl")
+        func find(_ path: String) -> String? {
+            SessionFiles.findProjectDirectory(for: path, configDirectory: config)?.lastPathComponent
+        }
+        // The nested `cwd` is a tool payload's, not the session's.
+        let lines: [JSONValue] = [
+            ["type": "user", "message": ["content": [["input": ["cwd": .string(shared + "/two")]]]]],
+            ["type": "user", "cwd": .string(shared + "/one")],
+        ]
+        try Data(lines.map(\.jsonString).joined(separator: "\n").utf8).write(to: transcript)
+        #expect(find(shared + "/one") == folder.lastPathComponent)
+        #expect(find(shared + "/two") == nil)
+
+        let moved: JSONValue = ["type": "relocated", "relocatedCwd": .string(shared + "/two")]
+        try Data((lines + [moved]).map(\.jsonString).joined(separator: "\n").utf8).write(to: transcript)
+        #expect(find(shared + "/one") == nil)
+        #expect(find(shared + "/two") == folder.lastPathComponent)
+    }
+
+    /// The CLI finds the messages a compaction kept by the uuids in its
+    /// metadata; a fork gives every message a new one.
+    @Test(arguments: [nil, "summary", "after"]) func forksKeepTheMessagesACompactionKept(upTo: String?) throws {
+        let fixture = try SessionFixture()
+        defer { fixture.remove() }
+        let ids = ["kept", "boundary", "summary", "after"].reduce(into: [String: String]()) { $0[$1] = UUID().uuidString.lowercased() }
+        func metadata(kept: String, anchor: String) -> JSONValue {
+            ["trigger": "manual",
+             "preservedMessages": ["anchorUuid": .string(anchor), "uuids": [.string(kept)]],
+             "preservedSegment": ["headUuid": .string(kept), "anchorUuid": .string(anchor), "tailUuid": .string(kept)]]
+        }
+        let original = metadata(kept: ids["kept"]!, anchor: ids["summary"]!)
+        try fixture.write(Self.a, [
+            entry("user", ids["kept"]!, parent: nil, "Hi", session: Self.a),
+            entry("system", ids["boundary"]!, parent: nil, "", session: Self.a, extra: ["compactMetadata": original]),
+            entry("user", ids["summary"]!, parent: ids["boundary"], "Summary", session: Self.a),
+            entry("user", ids["after"]!, parent: ids["summary"], "Next", session: Self.a),
+        ])
+        let fork = try forkSession(Self.a, upToMessageId: upTo.map { ids[$0]! }, configDirectory: fixture.config.path)
+        let text = try String(contentsOf: fixture.project.appendingPathComponent("\(fork.sessionId).jsonl"), encoding: .utf8)
+        let forked = try text.split(separator: "\n").map { try JSONValue.parse(String($0)) }
+        // A fork cut at the summary has no place for the kept messages: the CLI skips a list it cannot match.
+        let expected = upTo == "summary" ? original
+            : metadata(kept: forked[0]["uuid"]?.string ?? "", anchor: forked[2]["uuid"]?.string ?? "")
+        #expect(forked[1]["compactMetadata"] == expected)
+    }
+
     @Test func listsSessionsNewestFirstWithTitlesAndTags() throws {
         let fixture = try SessionFixture()
         defer { fixture.remove() }

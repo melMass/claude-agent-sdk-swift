@@ -23,7 +23,7 @@ import Testing
         #expect(messages.last?.resultMessage?.result == "Hello!")
         let record = try await fake.waitForRecord { $0["failure"] != nil || $0["stdin"]?.array?.count == 2 }
         #expect(record["failure"] == .null)
-        #expect(record["args"]?.array?.contains("haiku") == true)
+        #expect(record["args"]?.array?.contains("--model=haiku") == true)
         #expect(record["env"]?["CLAUDE_CODE_ENTRYPOINT"] == "sdk-swift")
     }
 
@@ -49,7 +49,7 @@ import Testing
         #expect(messages.last?.resultMessage?.result == "Hello!")
         let record = try await fake.waitForRecord { $0["failure"] != nil || $0["stdin"]?.array?.count == 2 }
         #expect(record["failure"] == .null)
-        #expect(record["args"]?.array?.contains("haiku") == true)
+        #expect(record["args"]?.array?.contains("--model=haiku") == true)
         #expect(record["env"]?["CLAUDE_CODE_ENTRYPOINT"] == "sdk-swift")
     }
 
@@ -94,7 +94,7 @@ import Testing
         #expect(messages.map(\.type) == ["result"])
         let record = try await fake.waitForRecord { $0["failure"] != nil || $0["stdin"]?.array?.count == 4 }
         #expect(record["failure"] == .null)
-        #expect(record["args"]?.array?.contains("--permission-prompt-tool") == true)
+        #expect(record["args"]?.array?.contains("--permission-prompt-tool=stdio") == true)
     }
 
     @Test func hookCallbacksAreRegisteredAndAnswered() async throws {
@@ -291,6 +291,54 @@ import Testing
         #expect(record["failure"] == .null)
     }
 
+    /// On a resume the CLI can rerun a deferred tool call with no new prompt:
+    /// its input stays open for the hook's answer, and closes at `idle`.
+    @Test(arguments: [["session_state": "running"], ["resumes_deferred_tool": true]] as [JSONValue])
+    func anEmptyPromptSequenceWaitsForARunUnderWay(initialized: JSONValue) async throws {
+        let fake = try FakeCLI(Steps.initialize(response: initialized) + [
+            ["sleep": 200],
+            ["send": ["type": "control_request", "request_id": "hook-1", "request": [
+                "subtype": "hook_callback", "callback_id": "hook_0", "tool_use_id": "t", "input": ["hook_event_name": "PreToolUse"],
+            ]]],
+            ["expect": ["type": "control_response", "response": ["subtype": "success", "request_id": "hook-1"]]],
+            Steps.sessionState("idle"),
+            ["expectEOF": true],
+        ]) { $0.hooks = [.preToolUse: [HookMatcher { _, _, _ in .empty }]] }
+        _ = try await collect(query(prompt: AsyncStream<UserInputMessage> { $0.finish() }, options: fake.options))
+        let record = try await fake.waitForRecord { $0["failure"] != nil || $0["stdin"]?.array?.count == 2 }
+        #expect(record["failure"] == .null)
+    }
+
+    @Test func anEmptyPromptSequenceClosesTheInputOfAnIdleCLI() async throws {
+        let fake = try FakeCLI(Steps.initialize(response: ["session_state": "idle"]) + [["expectEOF": true]]) {
+            $0.hooks = [.preToolUse: [HookMatcher { _, _, _ in .empty }]]
+        }
+        let messages = try await collect(query(prompt: AsyncStream<UserInputMessage> { $0.finish() }, options: fake.options))
+        #expect(messages.isEmpty)
+    }
+
+    @Test func blockingHooksNeedACLIThatHonoursThem() async throws {
+        let request: JSONValue = ["subtype": "initialize", "hooks": [
+            "PreToolUse": [["matcher": "Bash", "hookCallbackIds": ["hook_0"], "onFailure": "block"]],
+        ]]
+        func connect(_ response: JSONValue) async throws {
+            let fake = try FakeCLI(Steps.initialize(request, response: response)) {
+                $0.hooks = [.preToolUse: [HookMatcher(matcher: "Bash", onFailure: .block) { _, _, _ in .empty }]]
+            }
+            let client = ClaudeSDKClient(options: fake.options)
+            try await client.connect()
+            await client.disconnect()
+        }
+        try await connect(["hook_on_failure_supported": true])
+        await #expect(throws: CLIConnectionError.self) { try await connect([:]) }
+        await #expect(throws: CLIConnectionError.self) { try await connect(["hook_on_failure_supported": true, "hooks_applied": false]) }
+    }
+
+    @Test func autoModeCallsNobodyCheckedAreMarked() {
+        #expect(ToolPermissionContext(request: ["auto_mode_unchecked": true], requestId: "1").autoModeUnchecked)
+        #expect(!ToolPermissionContext(request: [:], requestId: "1").autoModeUnchecked)
+    }
+
     @Test func streamingInputWritesEachPromptThenCloses() async throws {
         let fake = try FakeCLI(Steps.initialize() + [
             Steps.expectUser("one"),
@@ -328,7 +376,7 @@ import Testing
             ["expect": ["type": "control_request", "request_id": "$m", "request": ["subtype": "set_model", "model": "sonnet"]]],
             ["send": ["type": "control_response", "response": ["subtype": "success", "request_id": "$m", "response": [:]]]],
             ["expect": ["type": "control_request", "request_id": "$p", "request": ["subtype": "set_permission_mode", "mode": "acceptEdits"]]],
-            ["send": ["type": "control_response", "response": ["subtype": "success", "request_id": "$p", "response": [:]]]],
+            ["send": ["type": "control_response", "response": ["subtype": "success", "request_id": "$p", "response": ["mode": "manual"]]]],
             ["expect": ["type": "control_request", "request_id": "$s", "request": ["subtype": "mcp_status"]]],
             ["send": ["type": "control_response", "response": ["subtype": "success", "request_id": "$s", "response": [
                 "mcpServers": [["name": "calc", "status": "connected", "serverInfo": ["name": "calc", "version": "1.0.0"], "tools": [["name": "add"]]]],
@@ -356,7 +404,8 @@ import Testing
         #expect(first.last?.resultMessage?.result == "one")
 
         try await client.setModel("sonnet")
-        try await client.setPermissionMode(.acceptEdits)
+        // The mode in effect, not the one asked for; `manual` is the CLI's alias for `default`.
+        #expect(try await client.setPermissionMode(.acceptEdits) == .default)
         let status = try await client.getMcpStatus()
         #expect(status.first?.status == "connected")
         #expect(status.first?.tools == ["add"])

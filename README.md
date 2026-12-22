@@ -213,7 +213,9 @@ result's `subtype`, `errors`, `apiErrorStatus`, …), `CLIJSONDecodeError`,
 
 ## Parity
 
-Compared with the Python SDK 0.2.165 and the TypeScript SDK 0.3.296, against Claude Code 2.1.296.
+Compared with the Python SDK 0.2.202 and the TypeScript SDK 0.3.296, against Claude Code 2.1.355.
+A daily workflow reads the Python version from the line above and opens an
+issue when a later release changes the SDK's source.
 
 | Area | Python | TypeScript | Swift |
 |---|---|---|---|
@@ -226,7 +228,8 @@ Compared with the Python SDK 0.2.165 and the TypeScript SDK 0.3.296, against Cla
 | `get_context_usage`, `get_usage`, `stop_task`, `backgroundTasks`, `cancelAsyncMessage`, `readFile`, `seedReadState`, reload plugins/skills/output styles, `applyFlagSettings`, `updateSettings`, `getSettings` | partly | ✓ | ✓ |
 | `initializationResult` / `get_server_info`, `supportedModels/Commands/Agents`, `accountInfo`, `reinitialize` | ✓ | ✓ | ✓ |
 | `canUseTool` with updated input and permission updates | ✓ | ✓ | ✓ |
-| Hooks over `hook_callback`, all events, matchers, timeouts, typed outputs | ✓ | ✓ | ✓ |
+| Auto mode calls that cannot be checked (`ask_when_auto_mode_cannot_check`) | ✓ | ✓ | ✓ `asksWhenAutoModeCannotCheck` |
+| Hooks over `hook_callback`, all events, matchers, timeouts, `on_failure`, typed outputs | ✓ | ✓ | ✓ |
 | In-process MCP servers (`tool`, `createSdkMcpServer`, schema validation, annotations, `maxResultSizeChars`, cancellation) | ✓ | ✓ | ✓ (schema as JSON Schema or a type map; `Decodable` inputs) |
 | External MCP servers (stdio / SSE / HTTP / config file) | ✓ | ✓ | ✓ |
 | Agents, `agent`, skills, plugins, sandbox, settings, managed settings | ✓ | ✓ | ✓ |
@@ -235,6 +238,7 @@ Compared with the Python SDK 0.2.165 and the TypeScript SDK 0.3.296, against Cla
 | `onElicitation`, `onUserDialog` | – | ✓ | ✓ |
 | Typed messages + raw JSON + unknown-frame fallback | ✓ (drops unknown) | ✓ | ✓ (`Message.unknown`) |
 | Run-end handling (session state, background agents, ceiling) | ✓ | ✓ | ✓ |
+| Responses that wait for background agents (`wait_for_background_agents`) | ✓ | (via `Query`) | ✓ `waitsForBackgroundAgents` |
 | Error types (`CLINotFound`, `ProcessError`, `ResultError`, JSON decode) | ✓ | ✓ | ✓ |
 | Session helpers: list, info, messages, subagents, rename, tag, delete, fork | ✓ | ✓ | ✓ |
 | Running sessions, resume guard, `resumeCommand`, `writeSession`, change streams | – | – | ✓ |
@@ -254,6 +258,10 @@ Not supported, and why:
   `initialize` rather than argv; use a string, `.custom` or `.preset`.
 - **`toolConfig`, `pluginDelivery: 'initialize'`, per-server `sdkMcpServerConfigs`**
   (TypeScript): undocumented on the wire or tied to `--await-initialize`.
+- **A derived app label** (Python): set `clientApp` yourself; no released Claude Code uses the derived one yet.
+- **`--await-initialize` on every resume** (Python, for its bundled CLI only): this SDK runs the
+  installed CLI, and versions before 2.1.261 exit on the flag. To let your hooks see a
+  deferred tool call that a resume reruns, set `extraArgs["await-initialize"] = .some(nil)`.
 - **`user`** (Python, run the CLI as another OS user): Foundation's `Process` cannot.
 - **The CLI version probe and `CanUseToolShadowedWarning`** (Python): advisory
   log output only.

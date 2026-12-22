@@ -93,6 +93,48 @@ struct LiveTests {
         #expect(answer.lowercased().contains("zeppelin"))
     }
 
+    /// The CLI applies a rule for the whole tool: it asks about the first call only.
+    @Test func aRuleForTheWholeToolStopsTheAsking() async throws {
+        let asked = Locked(0)
+        let ran = Locked(0)
+        let roll = tool("roll", "Rolls a die for a player.", inputSchema: ["player": .string]) { _ in
+            ran.withLock { $0 += 1 }
+            return .text("4")
+        }
+        var options = Self.options
+        options.permissionMode = .default
+        options.mcpServers = ["dice": createSdkMcpServer(name: "dice", tools: [roll])]
+        options.canUseTool = { name, _, _ in
+            asked.withLock { $0 += 1 }
+            return .allow(updatedPermissions: [.addRules([PermissionRuleValue(toolName: name)], behavior: .allow)])
+        }
+        let messages = try await collect(query(
+            prompt: "Call roll for player Ada. After you have its result, call roll for player Bob. Then say done.", options: options))
+        sessions.add(messages)
+        #expect(ran.withLock { $0 } == 2)
+        #expect(asked.withLock { $0 } == 1)
+    }
+
+    @Test func aResponseWaitsForABackgroundAgent() async throws {
+        var options = Self.options
+        options.tools = .list(["Agent"])
+        options.allowedTools = ["Agent"]
+        options.waitsForBackgroundAgents = true
+        options.agents = ["scout": AgentDefinition(
+            description: "Knows the secret word.", prompt: "Reply with exactly: zeppelin", model: "haiku", background: true)]
+        let client = ClaudeSDKClient(options: options)
+        try await client.connect()
+        try await client.query("Start the scout agent in the background to learn the secret word. When it reports, tell me the word.")
+        let messages = try await collect(client.receiveResponse())
+        await client.disconnect()
+        sessions.add(messages)
+        let kinds = messages.map(BackgroundAgentTests.describe)
+        let firstResult = try #require(kinds.firstIndex { $0.hasPrefix("result:") })
+        let finished = try #require(kinds.lastIndex(of: "task_notification"))
+        #expect(firstResult < finished)
+        #expect(messages.last?.resultMessage?.result?.lowercased().contains("zeppelin") == true)
+    }
+
     @Test func userPromptSubmitHookAddsContext() async throws {
         var options = Self.options
         options.hooks = [.userPromptSubmit: [HookMatcher { input, _, _ in

@@ -208,18 +208,66 @@ import Testing
 
 @Suite struct CallbackWireTests {
     @Test func permissionResultsOnTheWire() {
-        #expect(PermissionResult.allow.json(originalInput: ["a": 1]) == ["behavior": "allow", "updatedInput": ["a": 1]])
+        #expect(PermissionResult.allow.json(toolName: "Bash", originalInput: ["a": 1]) == ["behavior": "allow", "updatedInput": ["a": 1]])
         let rule = PermissionUpdate.addRules([PermissionRuleValue(toolName: "Bash", ruleContent: "ls")], behavior: .allow,
                                              destination: .localSettings)
-        #expect(PermissionResult.allow(updatedInput: ["a": 2], updatedPermissions: [rule]).json(originalInput: ["a": 1]) == [
+        let allowed = PermissionResult.allow(updatedInput: ["a": 2], updatedPermissions: [rule])
+        #expect(allowed.json(toolName: "Bash", originalInput: ["a": 1]) == [
             "behavior": "allow", "updatedInput": ["a": 2],
             "updatedPermissions": [["type": "addRules", "destination": "localSettings", "behavior": "allow",
                                     "rules": [["toolName": "Bash", "ruleContent": "ls"]]]],
         ])
-        #expect(PermissionResult.deny(message: "no").json(originalInput: [:]) == ["behavior": "deny", "message": "no"])
-        #expect(PermissionResult.deny(message: "no", interrupt: true).json(originalInput: [:])["interrupt"] == true)
+        #expect(PermissionResult.deny(message: "no").json(toolName: "Bash", originalInput: [:]) == ["behavior": "deny", "message": "no"])
+        #expect(PermissionResult.deny(message: "no", interrupt: true).json(toolName: "Bash", originalInput: [:])["interrupt"] == true)
+        for blank in ["", " \n"] {
+            #expect(PermissionResult.deny(message: blank).json(toolName: "Bash", originalInput: [:])["message"]
+                == "Permission to use Bash has been denied.")
+        }
         #expect(PermissionUpdate(json: rule.json) == rule)
         #expect(PermissionUpdate.setMode(.acceptEdits).json == ["type": "setMode", "mode": "acceptEdits", "destination": "session"])
+    }
+
+    /// The CLI rejects a null `ruleContent` or a missing field, and then every update of the response.
+    @Test func permissionUpdatesHaveTheShapeTheCLIAccepts() {
+        let wholeTool = PermissionUpdate(type: .addRules, rules: [PermissionRuleValue(toolName: "Bash")], behavior: .allow)
+        #expect(wholeTool.json == [
+            "type": "addRules", "destination": "session", "behavior": "allow", "rules": [["toolName": "Bash"]],
+        ])
+        for incomplete in [
+            PermissionUpdate(type: .addRules, rules: []), PermissionUpdate(type: .removeRules, behavior: .deny),
+            PermissionUpdate(type: .setMode), PermissionUpdate(type: .addDirectories),
+        ] {
+            let result = PermissionResult.allow(updatedPermissions: [wholeTool, incomplete])
+            #expect(result.json(toolName: "Bash", originalInput: [:]) == ["behavior": "allow", "updatedInput": [:]])
+        }
+    }
+
+    @Test func eventSpecificHookOutputs() {
+        let cases: [(HookSpecificOutput, JSONValue)] = [
+            (.sessionStart(watchPaths: ["/a"], reloadSkills: true),
+             ["hookEventName": "SessionStart", "watchPaths": ["/a"], "reloadSkills": true]),
+            (.userPromptExpansion(suppressOriginalPrompt: true), ["hookEventName": "UserPromptExpansion", "suppressOriginalPrompt": true]),
+            (.permissionDenied(retry: true), ["hookEventName": "PermissionDenied", "retry": true]),
+            (.preModelSwitch(permissionDecision: .deny), ["hookEventName": "PreModelSwitch", "permissionDecision": "deny"]),
+            (.postModelSwitch(additionalContext: "x"), ["hookEventName": "PostModelSwitch", "additionalContext": "x"]),
+            (.elicitation(.accept(content: ["a": 1])), ["hookEventName": "Elicitation", "action": "accept", "content": ["a": 1]]),
+            (.elicitationResult(.decline), ["hookEventName": "ElicitationResult", "action": "decline"]),
+            (.cwdChanged(watchPaths: []), ["hookEventName": "CwdChanged", "watchPaths": []]),
+            (.fileChanged(watchPaths: ["/b"]), ["hookEventName": "FileChanged", "watchPaths": ["/b"]]),
+            (.worktreeCreate(worktreePath: "/w"), ["hookEventName": "WorktreeCreate", "worktreePath": "/w"]),
+            (.messageDisplay(displayContent: "hi"), ["hookEventName": "MessageDisplay", "displayContent": "hi"]),
+        ]
+        for (output, expected) in cases { #expect(output.json == expected) }
+    }
+
+    @Test func messagesNameThePromptsTheyAnswer() {
+        let named: [String: JSONValue] = ["user_message_uuid": "b", "user_message_uuids": ["a", "b"]]
+        func message(_ fields: [String: JSONValue]) -> Message { Message(json: .object(fields.merging(named) { $1 })) }
+        #expect(message(["type": "result"]).resultMessage?.userMessageUuid == "b")
+        #expect(message(["type": "result"]).resultMessage?.userMessageUuids == ["a", "b"])
+        #expect(message(["type": "assistant", "message": ["content": []]]).assistantMessage?.userMessageUuids == ["a", "b"])
+        guard case let .streamEvent(event) = message(["type": "stream_event"]) else { return #expect(Bool(false)) }
+        #expect(event.userMessageUuid == "b" && event.userMessageUuids == ["a", "b"])
     }
 
     @Test func hookOutputsOnTheWire() {
