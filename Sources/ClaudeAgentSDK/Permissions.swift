@@ -34,6 +34,7 @@ public enum PermissionUpdateDestination: String, Sendable, Hashable, Codable {
 /// command pattern (`Bash` + `git status`).
 public struct PermissionRuleValue: Sendable, Hashable {
     public var toolName: String
+    /// What the rule matches within the tool, e.g. `npm test` for Bash. Nil covers every use of the tool.
     public var ruleContent: String?
 
     public init(toolName: String, ruleContent: String? = nil) {
@@ -55,6 +56,7 @@ public struct PermissionUpdate: Sendable, Hashable {
     public var behavior: PermissionBehavior?
     public var mode: PermissionMode?
     public var directories: [String]?
+    /// Where the update applies and is kept. Nil is sent as `session`.
     public var destination: PermissionUpdateDestination?
 
     public init(
@@ -86,14 +88,30 @@ public struct PermissionUpdate: Sendable, Hashable {
         PermissionUpdate(type: .addDirectories, directories: directories, destination: destination)
     }
 
+    /// The name of a field this kind of update needs and lacks. The CLI
+    /// rejects such an update, and with it every other one of the same response.
+    var missingField: String? {
+        switch type {
+        case .addRules, .replaceRules, .removeRules: rules == nil ? "rules" : behavior == nil ? "behavior" : nil
+        case .setMode: mode == nil ? "mode" : nil
+        case .addDirectories, .removeDirectories: directories == nil ? "directories" : nil
+        }
+    }
+
     /// The wire form: only the fields that belong to this kind of update.
     public var json: JSONValue {
-        var object: [String: JSONValue] = ["type": .string(type.rawValue)]
-        object.set("destination", destination.map { .string($0.rawValue) })
+        var object: [String: JSONValue] = [
+            "type": .string(type.rawValue), "destination": .string((destination ?? .session).rawValue),
+        ]
         switch type {
         case .addRules, .replaceRules, .removeRules:
             object.set("rules", rules.map { rules in
-                .array(rules.map { ["toolName": .string($0.toolName), "ruleContent": JSONValue($0.ruleContent)] })
+                .array(rules.map { rule in
+                    // The CLI rejects a null `ruleContent`; a rule for the whole tool leaves it out.
+                    var wire: [String: JSONValue] = ["toolName": .string(rule.toolName)]
+                    wire.set("ruleContent", rule.ruleContent.map(JSONValue.string))
+                    return .object(wire)
+                })
             })
             object.set("behavior", behavior.map { .string($0.rawValue) })
         case .setMode:
@@ -141,6 +159,11 @@ public struct ToolPermissionContext: Sendable {
     public var description: String?
     /// For `mcp__*` tools: the server's name and where it was configured (`sdk` for in-process servers).
     public var mcpServer: (name: String, source: String)?
+    /// Auto mode's safety check did not run for this call: show it to a
+    /// person, with ``decisionReason`` and the fact that nothing checked it.
+    /// Allowing it covers this call only; the CLI drops any `updatedPermissions`.
+    /// See ``ClaudeAgentOptions/asksWhenAutoModeCannotCheck``.
+    public var autoModeUnchecked: Bool
     /// The control request's id.
     public var requestId: String
     /// The whole request as the CLI sent it.
@@ -158,6 +181,7 @@ public struct ToolPermissionContext: Sendable {
         if let server = request["mcp_server"], let name = server["name"]?.string {
             mcpServer = (name, server["source"]?.string ?? "")
         }
+        autoModeUnchecked = request["auto_mode_unchecked"]?.bool == true
         self.requestId = requestId
         raw = request
     }
@@ -166,22 +190,36 @@ public struct ToolPermissionContext: Sendable {
 /// The answer to a permission request.
 public enum PermissionResult: Sendable, Hashable {
     /// Runs the tool, with `updatedInput` in place of the model's input when
-    /// given, and applies `updatedPermissions` when given.
+    /// given, and applies `updatedPermissions` when given. If one of the
+    /// updates lacks a field its type needs, none are sent and a warning is logged.
     case allow(updatedInput: JSONValue? = nil, updatedPermissions: [PermissionUpdate]? = nil)
-    /// Refuses the call; the model reads `message`. `interrupt` also ends the turn.
+    /// Refuses the call; the model reads `message`, or a sentence naming the
+    /// tool when it is blank. `interrupt` also ends the turn.
     case deny(message: String = "", interrupt: Bool = false)
 
     /// Allows the call unchanged.
     public static var allow: PermissionResult { .allow() }
 
-    func json(originalInput: JSONValue) -> JSONValue {
+    func json(toolName: String, originalInput: JSONValue) -> JSONValue {
         switch self {
         case let .allow(updatedInput, updatedPermissions):
             var object: [String: JSONValue] = ["behavior": "allow", "updatedInput": updatedInput ?? originalInput]
-            object.set("updatedPermissions", updatedPermissions.map { .array($0.map(\.json)) })
+            // All together or not at all: the incomplete one may be a restriction the others were meant to come with.
+            if let incomplete = updatedPermissions?.first(where: { $0.missingField != nil }), let field = incomplete.missingField {
+                logWarning("""
+                    canUseTool allowed \(toolName), but none of its permission updates were applied: \
+                    a \(incomplete.type.rawValue) update has no \(field).
+                    """)
+            } else {
+                object.set("updatedPermissions", updatedPermissions.map { .array($0.map(\.json)) })
+            }
             return .object(object)
         case let .deny(message, interrupt):
-            var object: [String: JSONValue] = ["behavior": "deny", "message": .string(message)]
+            // The message can become an error tool result, and the API refuses one with empty content.
+            let blank = message.allSatisfy(\.isWhitespace)
+            var object: [String: JSONValue] = [
+                "behavior": "deny", "message": .string(blank ? "Permission to use \(toolName) has been denied." : message),
+            ]
             if interrupt { object["interrupt"] = true }
             return .object(object)
         }

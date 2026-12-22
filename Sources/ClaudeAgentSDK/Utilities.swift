@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(os)
+import os
+#endif
 
 /// A value guarded by a lock, for state shared with callbacks that run on
 /// arbitrary threads (process termination, pipe readers).
@@ -21,6 +24,16 @@ final class Locked<Value>: @unchecked Sendable {
 func errorText(_ error: Error) -> String {
     if let localized = error as? LocalizedError, let description = localized.errorDescription { return description }
     return String(describing: error)
+}
+
+/// Reports something the caller should know that no error carries: to the
+/// unified log on Apple platforms, to stderr elsewhere.
+func logWarning(_ message: String) {
+    #if canImport(os)
+    Logger(subsystem: "ClaudeAgentSDK", category: "sdk").warning("\(message, privacy: .public)")
+    #else
+    FileHandle.standardError.write(Data("ClaudeAgentSDK: \(message)\n".utf8))
+    #endif
 }
 
 /// The SDK's version, sent to the CLI as `CLAUDE_AGENT_SDK_VERSION`.

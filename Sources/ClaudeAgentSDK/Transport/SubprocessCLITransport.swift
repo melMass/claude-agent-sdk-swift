@@ -55,13 +55,17 @@ public final class SubprocessCLITransport: Transport, @unchecked Sendable {
 
     private let launcher: Launcher?
 
-    /// The arguments the process was started with (after the executable).
-    public let arguments: [String]
+    /// The arguments, or why they could not be built (settings that do not load).
+    private let builtArguments: Result<[String], Error>
+
+    /// The arguments the process is started with (after the executable).
+    /// Empty when they could not be built; ``connect()`` then throws the reason.
+    public var arguments: [String] { (try? builtArguments.get()) ?? [] }
 
     public init(options: ClaudeAgentOptions) {
         self.options = options
         launcher = nil
-        arguments = options.cliArguments()
+        builtArguments = Result { try options.cliArguments() }
         (frames, framesContinuation) = AsyncThrowingStream.makeStream(of: JSONValue.self)
     }
 
@@ -70,12 +74,13 @@ public final class SubprocessCLITransport: Transport, @unchecked Sendable {
     public init(options: ClaudeAgentOptions, launcher: @escaping Launcher) {
         self.options = options
         self.launcher = launcher
-        arguments = options.cliArguments()
+        builtArguments = Result { try options.cliArguments() }
         (frames, framesContinuation) = AsyncThrowingStream.makeStream(of: JSONValue.self)
     }
 
     public func connect() async throws {
         guard !state.withLock({ $0.started }) else { return }
+        let arguments = try builtArguments.get()
         if let launcher {
             try start(launcher(arguments, options.processEnvironment()))
             return
@@ -166,6 +171,11 @@ public final class SubprocessCLITransport: Transport, @unchecked Sendable {
         }
         let box = ProcessBox(process)
         if await Self.waitForExit(box, within: Self.gracefulExitTimeout) { return }
+        logWarning("""
+            Claude Code (pid \(process.processIdentifier)) was still running \(Self.gracefulExitTimeout) after its input closed, so it was \
+            stopped. Unfinished work was lost, such as a reply in progress, a subagent or a background command. To let background \
+            subagents finish, set waitsForBackgroundAgents and read receiveResponse() to the end before disconnecting.
+            """)
         process.terminate()
         if await Self.waitForExit(box, within: .seconds(5)) { return }
         kill(process.processIdentifier, SIGKILL)

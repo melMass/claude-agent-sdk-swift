@@ -143,6 +143,9 @@ public func forkSession(
         forked["timestamp"] = index == writable.count - 1 ? .string(now) : (original["timestamp"] ?? .string(now))
         forked["isSidechain"] = false
         forked["forkedFrom"] = ["sessionId": .string(sessionId), "messageUuid": .string(uuid)]
+        if let metadata = original["compactMetadata"]?.object {
+            forked["compactMetadata"] = .object(remapKeptMessages(metadata, mapping: mapping, forkEnd: upToMessageId))
+        }
         for key in ["teamName", "agentName", "slug", "sourceToolAssistantUUID"] { forked[key] = nil }
         lines.append(compact(.object(forked)))
     }
@@ -171,6 +174,31 @@ public func forkSession(
         atPath: forkURL.path, contents: Data((lines.joined(separator: "\n") + "\n").utf8), attributes: [.posixPermissions: 0o600])
     else { throw CLIConnectionError("Could not write \(forkURL.path)") }
     return ForkSessionResult(sessionId: forkId)
+}
+
+/// Points a compaction's lists of kept messages at the fork's uuids.
+///
+/// On resume the CLI puts the kept messages after their anchor (normally the
+/// summary). A fork cut at or before the anchor has no place for them, so its
+/// list stays as it is: the CLI skips a list whose uuids it cannot find.
+private func remapKeptMessages(
+    _ metadata: [String: JSONValue], mapping: [String: String], forkEnd: String?
+) -> [String: JSONValue] {
+    func remap(_ value: JSONValue) -> JSONValue {
+        switch value {
+        case let .array(items): .array(items.map(remap))
+        case let .string(uuid): .string(mapping[uuid] ?? uuid)
+        default: value
+        }
+    }
+    var remapped = metadata
+    for key in ["preservedMessages", "preservedSegment"] {
+        guard let kept = metadata[key]?.object, let anchor = kept["anchorUuid"]?.string,
+              mapping[anchor] != nil, anchor != forkEnd
+        else { continue }
+        remapped[key] = .object(kept.mapValues(remap))
+    }
+    return remapped
 }
 
 /// Strips format, private-use and unassigned characters (zero-width spaces,
