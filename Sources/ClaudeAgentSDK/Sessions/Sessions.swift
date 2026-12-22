@@ -16,11 +16,15 @@ public struct SDKSessionInfo: Sendable, Hashable {
     public var tag: String?
     /// From the first entry's timestamp.
     public var createdAt: Date?
+    /// Whether the session is archived (``archiveSession(_:directory:configDirectory:)``):
+    /// false once it was unarchived or got another prompt, nil if it never was or comes from a ``SessionStore``.
+    public var isArchived: Bool?
 
     /// A value made by hand, for previews and tests; ``listSessions(directory:limit:offset:includeWorktrees:configDirectory:)`` reads real ones.
     public init(
         sessionId: String, summary: String, lastModified: Date, fileSize: Int? = nil, customTitle: String? = nil,
-        firstPrompt: String? = nil, gitBranch: String? = nil, cwd: String? = nil, tag: String? = nil, createdAt: Date? = nil
+        firstPrompt: String? = nil, gitBranch: String? = nil, cwd: String? = nil, tag: String? = nil, createdAt: Date? = nil,
+        isArchived: Bool? = nil
     ) {
         self.sessionId = sessionId
         self.summary = summary
@@ -32,6 +36,7 @@ public struct SDKSessionInfo: Sendable, Hashable {
         self.cwd = cwd
         self.tag = tag
         self.createdAt = createdAt
+        self.isArchived = isArchived
     }
 }
 
@@ -88,14 +93,16 @@ public struct ForkSessionResult: Sendable, Hashable {
     public var sessionId: String
 }
 
-private func parseDate(_ text: String) -> Date? {
+/// A timestamp as transcripts write them (ISO 8601, with or without fractional seconds).
+func parseDate(_ text: String) -> Date? {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     if let date = formatter.date(from: text) { return date }
     return ISO8601DateFormatter().date(from: text)
 }
 
-private func sessionInfo(id: String, lite: SessionFiles.Lite, projectPath: String?) -> SDKSessionInfo? {
+/// A session's metadata from the ends of its transcript; nil for a sidechain or one with nothing to show.
+func sessionInfo(id: String, lite: SessionFiles.Lite, projectPath: String?, project: URL? = nil) -> SDKSessionInfo? {
     let firstLine = lite.head.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? lite.head
     if firstLine.contains("\"isSidechain\":true") || firstLine.contains("\"isSidechain\": true") { return nil }
     let customTitle = SessionFiles.lastStringField(lite.tail, "customTitle") ?? SessionFiles.lastStringField(lite.head, "customTitle")
@@ -112,7 +119,8 @@ private func sessionInfo(id: String, lite: SessionFiles.Lite, projectPath: Strin
         firstPrompt: firstPrompt.isEmpty ? nil : firstPrompt,
         gitBranch: SessionFiles.lastStringField(lite.tail, "gitBranch") ?? SessionFiles.firstStringField(lite.head, "gitBranch"),
         cwd: SessionFiles.firstStringField(lite.head, "cwd") ?? projectPath, tag: tag,
-        createdAt: SessionFiles.firstStringField(lite.head, "timestamp").flatMap(parseDate))
+        createdAt: SessionFiles.firstStringField(lite.head, "timestamp").flatMap(parseDate),
+        isArchived: project.flatMap { SessionFiles.isArchived(id, in: $0, lite: lite) })
 }
 
 private func sessions(in project: URL, projectPath: String?) -> [SDKSessionInfo] {
@@ -121,7 +129,7 @@ private func sessions(in project: URL, projectPath: String?) -> [SDKSessionInfo]
         guard file.pathExtension == "jsonl" else { return nil }
         let id = file.deletingPathExtension().lastPathComponent
         guard SessionFiles.isUUID(id), let lite = SessionFiles.readLite(file) else { return nil }
-        return sessionInfo(id: id, lite: lite, projectPath: projectPath)
+        return sessionInfo(id: id, lite: lite, projectPath: projectPath, project: project)
     }
 }
 
@@ -171,7 +179,7 @@ public func getSessionInfo(_ sessionId: String, directory: String? = nil, config
     guard SessionFiles.isUUID(sessionId) else { return nil }
     for (project, path) in SessionFiles.candidateProjectDirectories(directory: directory, configDirectory: configDirectory) {
         if let lite = SessionFiles.readLite(project.appendingPathComponent("\(sessionId).jsonl")) {
-            return sessionInfo(id: sessionId, lite: lite, projectPath: path)
+            return sessionInfo(id: sessionId, lite: lite, projectPath: path, project: project)
         }
     }
     return nil
@@ -261,9 +269,7 @@ public struct SubagentInfo: Sendable, Hashable {
 public func listSubagentInfos(_ sessionId: String, directory: String? = nil, configDirectory: String? = nil) -> [SubagentInfo] {
     guard SessionFiles.isUUID(sessionId) else { return [] }
     return agentFiles(sessionId, directory: directory, configDirectory: configDirectory).map { agent in
-        let metaURL = agent.file.deletingLastPathComponent()
-            .appendingPathComponent(String(agent.file.lastPathComponent.dropLast(".jsonl".count)) + ".meta.json")
-        let meta = (try? Data(contentsOf: metaURL)).flatMap { try? JSONValue.parse($0) }
+        let meta = readAgentMetadata(besides: agent.file)
         return SubagentInfo(agentId: agent.id, toolUseId: meta?["toolUseId"]?.string, agentType: meta?["agentType"]?.string,
                             description: meta?["description"]?.string, isFinished: meta?["finished"]?.bool ?? false)
     }
@@ -279,10 +285,22 @@ public func getSubagentMessages(
           let match = agentFiles(sessionId, directory: directory, configDirectory: configDirectory).first(where: { $0.id == agentId }),
           let content = try? Data(contentsOf: match.file, options: .mappedIfSafe)
     else { return [] }
-    let metaURL = match.file.deletingLastPathComponent()
-        .appendingPathComponent(String(match.file.lastPathComponent.dropLast(".jsonl".count)) + ".meta.json")
-    let meta = (try? Data(contentsOf: metaURL)).flatMap { try? JSONValue.parse($0) }
-    let entries = SessionFiles.transcriptEntries(content)
+    return subagentMessages(
+        SessionFiles.transcriptEntries(content), metadata: readAgentMetadata(besides: match.file), limit: limit, offset: offset)
+}
+
+/// Where a subagent transcript's metadata is: `agent-<id>.meta.json` beside `agent-<id>.jsonl`.
+func agentMetadataFile(besides transcript: URL) -> URL {
+    transcript.deletingLastPathComponent()
+        .appendingPathComponent(String(transcript.lastPathComponent.dropLast(".jsonl".count)) + ".meta.json")
+}
+
+func readAgentMetadata(besides transcript: URL) -> JSONValue? {
+    (try? Data(contentsOf: agentMetadataFile(besides: transcript))).flatMap { try? JSONValue.parse($0) }
+}
+
+/// A subagent's conversation from the chain entries of its transcript.
+func subagentMessages(_ entries: [JSONValue], metadata meta: JSONValue?, limit: Int?, offset: Int) -> [SessionMessage] {
     var byUUID: [String: JSONValue] = [:]
     for entry in entries { byUUID[entry["uuid"]?.string ?? ""] = entry }
     var chain: [JSONValue] = []

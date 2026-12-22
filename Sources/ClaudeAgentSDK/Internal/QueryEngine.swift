@@ -49,6 +49,8 @@ actor QueryEngine {
     /// the expected end of a failed run, reported as a ``ResultError``.
     private var lastErrorResult: JSONValue?
 
+    /// Copies transcripts to ``ClaudeAgentOptions/sessionStore``.
+    private var mirror: TranscriptMirror?
     /// The CLI's answer to `initialize`, for the state it reports there.
     private var initializeResponse: JSONValue = [:]
 
@@ -83,6 +85,12 @@ actor QueryEngine {
         guard !started else { return }
         started = true
         try await transport.connect()
+        if let store = options.sessionStore {
+            let channel = channel
+            mirror = TranscriptMirror(
+                store: store, projectsDirectory: (transport as? StoreResumingTransport)?.projectsDirectory ?? options.projectsDirectory,
+                flushMode: options.sessionStoreFlush, onError: { channel.push(Message(json: $0.frame)) })
+        }
         let frames = transport.readMessages()
         readTask = Task { [weak self] in
             do {
@@ -101,11 +109,12 @@ actor QueryEngine {
     /// and waits for the CLI's answer.
     @discardableResult
     func initialize() async throws -> JSONValue {
-        var fields = options.initializeFields()
-        fields["hooks"] = registerHooks()
         do {
+            var fields = try options.initializeFields()
+            fields["hooks"] = registerHooks()
             let response = try await request("initialize", fields, timeout: Self.initializeTimeout)
             try requireBlockingHooks(response)
+            try requireDeliveredOptions(response)
             initializeResponse = response
             initialization.succeed(response)
             return response
@@ -129,6 +138,25 @@ actor QueryEngine {
             throw CLIConnectionError(
                 "This session was already running and did not register your hooks, so a hook with onFailure: .block would never run. "
                     + "Start a new session, or remove onFailure: .block from your hooks.")
+        }
+    }
+
+    /// Throws when options sent in `initialize` did not take: settings can
+    /// carry permission rules, which the session must not run without.
+    private func requireDeliveredOptions(_ response: JSONValue) throws {
+        if options.settingsInInitialize, response["settings_applied"]?.bool != true {
+            throw CLIConnectionError(
+                "Claude Code did not confirm the settings sent at initialize, which needs version 2.1.327 or later. "
+                    + "Update it, or set settingsDelivery to .commandLine.")
+        }
+        guard !options.mcpServersInInitialize.isEmpty else { return }
+        switch response["mcp_servers_applied"]?.bool {
+        case true?: break
+        case false?: logWarning("Claude Code did not take the MCP servers sent at initialize; the session may run without them.")
+        case nil:
+            throw CLIConnectionError(
+                "Claude Code did not take the MCP servers sent at initialize, which needs version 2.1.326 or later. "
+                    + "Update it, or set mcpServersDelivery to .commandLine.")
         }
     }
 
@@ -176,6 +204,7 @@ actor QueryEngine {
         handlers = [:]
         for bridge in bridges.values { await bridge.close() }
         await transport.close()
+        await mirror?.flush()
         let error = CLIConnectionError("The session was closed")
         for promise in pending.values { promise.fail(error) }
         pending = [:]
@@ -330,8 +359,13 @@ actor QueryEngine {
     // MARK: Reading
 
     private func route(_ frame: JSONValue) async {
-        guard !closed else { return }
         let type = frame["type"]?.string
+        if type == "transcript_mirror" {
+            // Also after close(): the CLI saves the end of the session on its way out.
+            await mirror?.enqueue(frame)
+            return
+        }
+        guard !closed else { return }
         switch type {
         case "control_response":
             guard let response = frame["response"], let id = response["request_id"]?.string,
@@ -350,8 +384,6 @@ actor QueryEngine {
             return
         case "control_cancel_request":
             if let id = frame["request_id"]?.string { handlers.removeValue(forKey: id)?.cancel() }
-            return
-        case "transcript_mirror":
             return
         default:
             break
@@ -373,6 +405,8 @@ actor QueryEngine {
         }
 
         if type == "result" {
+            // A reader that sees the result finds the turn in the store.
+            await mirror?.flush()
             resultReceived = true
             turnInProgress = false
             if sessionState == nil || sessionState == "idle" || !hasBidirectionalNeeds {
@@ -393,6 +427,7 @@ actor QueryEngine {
     }
 
     private func readerEnded(error: Error?) async {
+        await mirror?.flush()
         var failure = error
         if let processError = error as? ProcessError, let result = lastErrorResult {
             failure = ResultError(result: result, exitCode: processError.exitCode)
@@ -556,6 +591,11 @@ actor QueryEngine {
         ceilingTask?.cancel()
         ceilingTask = nil
     }
+}
+
+/// The local CLI, which restores the session to resume from the options' store when there is one.
+func localTransport(_ options: ClaudeAgentOptions) -> Transport {
+    options.sessionStore == nil ? SubprocessCLITransport(options: options) : StoreResumingTransport(options: options)
 }
 
 /// Why a request from the CLI could not be answered; its text is the error response.

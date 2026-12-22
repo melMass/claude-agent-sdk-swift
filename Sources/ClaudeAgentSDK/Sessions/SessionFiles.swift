@@ -243,45 +243,107 @@ enum SessionFiles {
     private static let skippedPromptPattern =
         #"^(?:<local-command-stdout>|<session-start-hook>|<tick>|<goal>|\[Request interrupted by user[^\]]*\]|\s*<ide_opened_file>[\s\S]*</ide_opened_file>\s*$|\s*<ide_selection>[\s\S]*</ide_selection>\s*$)"#
 
-    /// The first prompt a person typed: tool results, meta and compact
-    /// summaries, slash commands and generated notices are skipped. Cut to 200 characters.
-    static func firstPrompt(fromHead head: String) -> String {
-        var commandFallback = ""
-        for line in head.split(separator: "\n", omittingEmptySubsequences: true) {
-            guard line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\""),
-                  !line.contains("\"tool_result\""),
-                  !(line.contains("\"isMeta\":true") || line.contains("\"isMeta\": true")),
-                  !(line.contains("\"isCompactSummary\":true") || line.contains("\"isCompactSummary\": true")),
-                  let entry = try? JSONValue.parse(String(line)), entry["type"] == "user",
-                  let content = entry["message"]?["content"]
-            else { continue }
-            let texts = content.string.map { [$0] }
-                ?? (content.array ?? []).compactMap { $0["type"] == "text" ? $0["text"]?.string : nil }
-            for raw in texts {
-                let text = raw.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
-                guard !text.isEmpty else { continue }
-                if let range = text.range(of: "<command-name>(.*?)</command-name>", options: .regularExpression) {
-                    if commandFallback.isEmpty {
-                        commandFallback = String(text[range]).replacingOccurrences(of: "<command-name>", with: "")
-                            .replacingOccurrences(of: "</command-name>", with: "")
-                    }
-                    continue
-                }
-                if text.range(of: skippedPromptPattern, options: .regularExpression) != nil { continue }
-                if text.count > 200 {
-                    var cut = String(text.prefix(200))
-                    while let last = cut.last, last.isWhitespace { cut.removeLast() }
-                    return cut + "\u{2026}"
-                }
-                return text
+    /// What a person typed in an entry.
+    enum PromptText: Equatable {
+        /// A prompt, cut to 200 characters.
+        case prompt(String)
+        /// The name of a slash command, when there is no other text.
+        case command(String)
+    }
+
+    /// The prompt in a user entry; nil for tool results, meta and compact
+    /// summaries, and generated notices.
+    static func promptText(_ entry: JSONValue) -> PromptText? {
+        guard entry["type"] == "user", entry["isMeta"]?.bool != true, entry["isCompactSummary"]?.bool != true,
+              let content = entry["message"]?["content"], content.array?.contains(where: { $0["type"] == "tool_result" }) != true
+        else { return nil }
+        let texts = content.string.map { [$0] }
+            ?? (content.array ?? []).compactMap { $0["type"] == "text" ? $0["text"]?.string : nil }
+        var command: PromptText?
+        for raw in texts {
+            let text = raw.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+            guard !text.isEmpty else { continue }
+            if let range = text.range(of: "<command-name>(.*?)</command-name>", options: .regularExpression) {
+                let name = String(text[range]).replacingOccurrences(of: "<command-name>", with: "")
+                    .replacingOccurrences(of: "</command-name>", with: "")
+                if command == nil, !name.isEmpty { command = .command(name) }
+                continue
+            }
+            if text.range(of: skippedPromptPattern, options: .regularExpression) != nil { continue }
+            if text.count > 200 {
+                var cut = String(text.prefix(200))
+                while let last = cut.last, last.isWhitespace { cut.removeLast() }
+                return .prompt(cut + "\u{2026}")
+            }
+            return .prompt(text)
+        }
+        return command
+    }
+
+    /// The first prompt among entries, else the first slash command, else empty.
+    static func firstPrompt(_ entries: some Sequence<JSONValue>) -> String {
+        var command = ""
+        for entry in entries {
+            switch promptText(entry) {
+            case let .prompt(text)?: return text
+            case let .command(name)?: if command.isEmpty { command = name }
+            case nil: break
             }
         }
-        return commandFallback
+        return command
+    }
+
+    /// ``firstPrompt(_:)`` of the start of a transcript.
+    static func firstPrompt(fromHead head: String) -> String {
+        firstPrompt(head.split(separator: "\n").lazy.compactMap { line in
+            // Told apart by text first: parsing every line would be slow.
+            guard line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\""), !line.contains("\"tool_result\"")
+            else { return nil }
+            return try? JSONValue.parse(String(line))
+        })
+    }
+
+    // MARK: Archive marks
+
+    /// A session's archive mark: a file beside its transcript, as the CLI and
+    /// the TypeScript SDK write it.
+    static func archiveMark(_ sessionId: String, in project: URL) -> URL {
+        project.appendingPathComponent(sessionId).appendingPathComponent("archived.json")
+    }
+
+    /// Whether a session is archived: nil if it never was. A prompt sent since the mark was made undoes it.
+    static func isArchived(_ sessionId: String, in project: URL, lite: Lite) -> Bool? {
+        guard let handle = try? FileHandle(forReadingFrom: archiveMark(sessionId, in: project)) else { return nil }
+        defer { try? handle.close() }
+        guard let data = try? handle.read(upToCount: 4096), let mark = try? JSONValue.parse(data),
+              let archived = mark["archived"]?.bool, let date = mark["at"]?.string.flatMap(parseDate) else { return nil }
+        guard archived else { return false }
+        let lines = lite.tail.split(separator: "\n") + (lite.tail == lite.head ? [] : lite.head.split(separator: "\n"))
+        return !lines.contains { line in
+            guard line.contains("\"user\"") || line.contains("\"queued_command\""),
+                  let entry = try? JSONValue.parse(String(line)), entry["isSidechain"]?.bool != true,
+                  isPrompt(entry), let sent = entry["timestamp"]?.string.flatMap(parseDate) else { return false }
+            return sent > date
+        }
+    }
+
+    /// Whether an entry is a prompt from a person, sent between turns or during one.
+    private static func isPrompt(_ entry: JSONValue) -> Bool {
+        let origin = entry["origin"]?["kind"]?.string ?? entry["attachment"]?["origin"]?["kind"]?.string
+        guard origin == nil || origin == "human" else { return false }
+        return isSteer(entry) || promptText(entry) != nil
+            || (entry["type"] == "user" && entry["isMeta"]?.bool != true
+                && entry["message"]?["content"]?.array?.contains { $0["type"] == "image" || $0["type"] == "document" } == true)
     }
 
     // MARK: Transcript entries
 
     static let chainEntryTypes: Set<String> = ["user", "assistant", "progress", "system", "attachment"]
+
+    /// Whether an entry belongs to the message chain.
+    static func isChainEntry(_ entry: JSONValue) -> Bool {
+        entry["type"]?.string.map(chainEntryTypes.contains) == true && entry["uuid"]?.string != nil
+    }
 
     /// The entries of a transcript that belong to the message chain (they have a uuid).
     static func transcriptEntries(_ content: String) -> [JSONValue] {

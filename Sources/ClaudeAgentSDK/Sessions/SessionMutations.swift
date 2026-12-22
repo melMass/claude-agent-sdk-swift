@@ -5,9 +5,8 @@ public struct SessionNotFoundError: ClaudeSDKError {
     public let message: String
 }
 
-private func compact(_ value: JSONValue) -> String { value.jsonString }
-
-private func nowStamp() -> String {
+/// The current time as transcripts write it.
+func nowStamp() -> String {
     let formatter = ISO8601DateFormatter()
     formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
     return formatter.string(from: Date())
@@ -30,16 +29,30 @@ private func appendToSession(_ sessionId: String, _ line: String, directory: Str
     throw SessionNotFoundError(message: "Session \(sessionId) not found" + (directory.map { " in project directory for \($0)" } ?? ""))
 }
 
-private func requireUUID(_ sessionId: String) throws {
+func requireUUID(_ sessionId: String) throws {
     guard SessionFiles.isUUID(sessionId) else { throw InvalidOptionsError("Invalid session_id: \(sessionId)") }
+}
+
+func validTitle(_ title: String) throws -> String {
+    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { throw InvalidOptionsError("title must be non-empty") }
+    return trimmed
+}
+
+/// A tag as it is saved: without invisible characters, and empty to clear it.
+func validTag(_ tag: String?) throws -> String {
+    guard let tag else { return "" }
+    let value = sanitizeUnicode(tag).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !value.isEmpty else { throw InvalidOptionsError("tag must be non-empty (use nil to clear)") }
+    return value
 }
 
 /// Renames a session by appending a custom-title entry; the latest title wins.
 public func renameSession(_ sessionId: String, title: String, directory: String? = nil, configDirectory: String? = nil) throws {
     try requireUUID(sessionId)
-    let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { throw InvalidOptionsError("title must be non-empty") }
-    let entry = JSONValue.orderedObject(["type": "custom-title", "customTitle": .string(trimmed), "sessionId": .string(sessionId)])
+    let entry = JSONValue.orderedObject([
+        "type": "custom-title", "customTitle": .string(try validTitle(title)), "sessionId": .string(sessionId),
+    ])
     try appendToSession(sessionId, entry + "\n", directory: directory, configDirectory: configDirectory)
 }
 
@@ -47,13 +60,32 @@ public func renameSession(_ sessionId: String, title: String, directory: String?
 /// Invisible and directional Unicode is stripped from the tag.
 public func tagSession(_ sessionId: String, tag: String?, directory: String? = nil, configDirectory: String? = nil) throws {
     try requireUUID(sessionId)
-    var value = ""
-    if let tag {
-        value = sanitizeUnicode(tag).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { throw InvalidOptionsError("tag must be non-empty (use nil to clear)") }
-    }
-    let entry = JSONValue.orderedObject(["type": "tag", "tag": .string(value), "sessionId": .string(sessionId)])
+    let entry = JSONValue.orderedObject(["type": "tag", "tag": .string(try validTag(tag)), "sessionId": .string(sessionId)])
     try appendToSession(sessionId, entry + "\n", directory: directory, configDirectory: configDirectory)
+}
+
+/// Archives a session: it stays on disk and in ``listSessions(directory:limit:offset:includeWorktrees:configDirectory:)``,
+/// with ``SDKSessionInfo/isArchived`` set, until a prompt is sent in it.
+/// The transcript does not change, and a process running the session goes on.
+public func archiveSession(_ sessionId: String, directory: String? = nil, configDirectory: String? = nil) throws {
+    try markSession(sessionId, archived: true, directory: directory, configDirectory: configDirectory)
+}
+
+/// Undoes ``archiveSession(_:directory:configDirectory:)``.
+public func unarchiveSession(_ sessionId: String, directory: String? = nil, configDirectory: String? = nil) throws {
+    try markSession(sessionId, archived: false, directory: directory, configDirectory: configDirectory)
+}
+
+private func markSession(_ sessionId: String, archived: Bool, directory: String?, configDirectory: String?) throws {
+    try requireUUID(sessionId)
+    guard let (_, project) = SessionFiles.findSessionFile(sessionId, directory: directory, configDirectory: configDirectory) else {
+        throw SessionNotFoundError(message: "Session \(sessionId) not found" + (directory.map { " in project directory for \($0)" } ?? ""))
+    }
+    let mark = SessionFiles.archiveMark(sessionId, in: project)
+    try FileManager.default.createDirectory(
+        at: mark.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    try JSONValue.object(["archived": .bool(archived), "at": .string(nowStamp()), "by": "sdk"]).data().write(to: mark, options: .atomic)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: mark.path)
 }
 
 /// Deletes a session's transcript and its subagent transcripts. There is no undo;
@@ -78,22 +110,50 @@ public func forkSession(
     configDirectory: String? = nil
 ) throws -> ForkSessionResult {
     try requireUUID(sessionId)
-    if let upToMessageId, !SessionFiles.isUUID(upToMessageId) {
-        throw InvalidOptionsError("Invalid up_to_message_id: \(upToMessageId)")
-    }
     guard let (file, project) = SessionFiles.findSessionFile(sessionId, directory: directory, configDirectory: configDirectory),
           let data = try? Data(contentsOf: file), !data.isEmpty
     else { throw SessionNotFoundError(message: "Session \(sessionId) not found") }
-    let content = String(decoding: data, as: UTF8.self)
+    let entries = String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { try? JSONValue.parse(String($0)) }
+    let fork = try forkEntries(entries, sessionId: sessionId, upToMessageId: upToMessageId, title: title) {
+        let head = String(decoding: data.prefix(SessionFiles.liteReadSize), as: UTF8.self)
+        let tail = String(decoding: data.suffix(SessionFiles.liteReadSize), as: UTF8.self)
+        return SessionFiles.lastStringField(tail, "customTitle") ?? SessionFiles.lastStringField(head, "customTitle")
+            ?? SessionFiles.lastStringField(tail, "aiTitle") ?? SessionFiles.lastStringField(head, "aiTitle")
+            ?? SessionFiles.firstPrompt(fromHead: head)
+    }
+    let forkURL = project.appendingPathComponent("\(fork.sessionId).jsonl")
+    guard FileManager.default.createFile(
+        atPath: forkURL.path, contents: Data(transcriptText(fork.entries).utf8), attributes: [.posixPermissions: 0o600])
+    else { throw CLIConnectionError("Could not write \(forkURL.path)") }
+    return ForkSessionResult(sessionId: fork.sessionId)
+}
 
+/// Entries as transcript lines. The CLI writes a chain entry's `parentUuid`
+/// first and any other entry's `type`, and readers scanning raw lines (e.g.
+/// for `{"type":"tag"`) rely on that.
+func transcriptText(_ entries: [JSONValue]) -> String {
+    entries.map { entry in
+        guard var fields = entry.object, let key = ["parentUuid", "type"].first(where: { fields[$0] != nil }),
+              let first = fields.removeValue(forKey: key)
+        else { return entry.jsonString + "\n" }
+        let lead = "{\"\(key)\":\(first.jsonString)"
+        return lead + (fields.isEmpty ? "}" : "," + JSONValue.object(fields).jsonString.dropFirst()) + "\n"
+    }.joined()
+}
+
+/// The entries of a copy of a session, under a new id and with fresh message uuids.
+func forkEntries(
+    _ entries: [JSONValue], sessionId: String, upToMessageId: String?, title: String?, originalTitle: () -> String
+) throws -> (sessionId: String, entries: [JSONValue]) {
+    if let upToMessageId, !SessionFiles.isUUID(upToMessageId) {
+        throw InvalidOptionsError("Invalid up_to_message_id: \(upToMessageId)")
+    }
     var transcript: [JSONValue] = []
     var replacements: [JSONValue] = []
-    let forkTypes: Set<String> = ["user", "assistant", "attachment", "system", "progress"]
-    for line in content.split(separator: "\n") {
-        guard let entry = try? JSONValue.parse(String(line)), let type = entry["type"]?.string else { continue }
-        if forkTypes.contains(type), entry["uuid"]?.string != nil {
+    for entry in entries {
+        if SessionFiles.isChainEntry(entry) {
             transcript.append(entry)
-        } else if type == "content-replacement", entry["sessionId"]?.string == sessionId, let list = entry["replacements"]?.array {
+        } else if entry["type"] == "content-replacement", entry["sessionId"]?.string == sessionId, let list = entry["replacements"]?.array {
             replacements += list
         }
     }
@@ -119,7 +179,7 @@ public func forkSession(
 
     let forkId = UUID().uuidString.lowercased()
     let now = nowStamp()
-    var lines: [String] = []
+    var copies: [JSONValue] = []
     for (index, original) in writable.enumerated() {
         guard case var .object(forked) = original, let uuid = original["uuid"]?.string else { continue }
         var parent: String?
@@ -147,33 +207,24 @@ public func forkSession(
             forked["compactMetadata"] = .object(remapKeptMessages(metadata, mapping: mapping, forkEnd: upToMessageId))
         }
         for key in ["teamName", "agentName", "slug", "sourceToolAssistantUUID"] { forked[key] = nil }
-        lines.append(compact(.object(forked)))
+        copies.append(.object(forked))
     }
     if !replacements.isEmpty {
-        lines.append(JSONValue.orderedObject([
+        copies.append([
             "type": "content-replacement", "sessionId": .string(forkId), "replacements": .array(replacements),
             "uuid": .string(UUID().uuidString.lowercased()), "timestamp": .string(now),
-        ]))
+        ])
     }
     var forkTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     if forkTitle.isEmpty {
-        let head = String(decoding: data.prefix(SessionFiles.liteReadSize), as: UTF8.self)
-        let tail = String(decoding: data.suffix(SessionFiles.liteReadSize), as: UTF8.self)
-        let derived = SessionFiles.lastStringField(tail, "customTitle") ?? SessionFiles.lastStringField(head, "customTitle")
-            ?? SessionFiles.lastStringField(tail, "aiTitle") ?? SessionFiles.lastStringField(head, "aiTitle")
-            ?? SessionFiles.firstPrompt(fromHead: head)
-        forkTitle = "\(derived.isEmpty ? "Forked session" : derived) (fork)"
+        let original = originalTitle()
+        forkTitle = "\(original.isEmpty ? "Forked session" : original) (fork)"
     }
-    lines.append(JSONValue.orderedObject([
+    copies.append([
         "type": "custom-title", "sessionId": .string(forkId), "customTitle": .string(forkTitle),
         "uuid": .string(UUID().uuidString.lowercased()), "timestamp": .string(now),
-    ]))
-
-    let forkURL = project.appendingPathComponent("\(forkId).jsonl")
-    guard FileManager.default.createFile(
-        atPath: forkURL.path, contents: Data((lines.joined(separator: "\n") + "\n").utf8), attributes: [.posixPermissions: 0o600])
-    else { throw CLIConnectionError("Could not write \(forkURL.path)") }
-    return ForkSessionResult(sessionId: forkId)
+    ])
+    return (forkId, copies)
 }
 
 /// Points a compaction's lists of kept messages at the fork's uuids.

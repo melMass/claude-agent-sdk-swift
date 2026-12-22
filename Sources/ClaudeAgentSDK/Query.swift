@@ -201,8 +201,18 @@ public final class Query: AsyncSequence, Sendable {
     // MARK: Reloading
 
     /// Reloads plugins; returns the refreshed commands, agents, plugins and MCP status.
-    public func reloadPlugins(holdOnCacheImpact: Bool = false) async throws -> JSONValue {
-        try await request("reload_plugins", holdOnCacheImpact ? ["hold_on_cache_impact": true] : [:])
+    ///
+    /// - Parameters:
+    ///   - adding: More local plugins to load into the session, by absolute path.
+    ///   - refuseIfBusy: Throws instead of reloading while the session works,
+    ///     on a CLI with the capability `reload_plugins_refuse_if_busy_v1`.
+    public func reloadPlugins(
+        holdOnCacheImpact: Bool = false, adding plugins: [SdkPluginConfig] = [], refuseIfBusy: Bool = false
+    ) async throws -> JSONValue {
+        var fields: [String: JSONValue] = holdOnCacheImpact ? ["hold_on_cache_impact": true] : [:]
+        if !plugins.isEmpty { fields["add_plugins"] = .array(plugins.map(\.json)) }
+        if refuseIfBusy { fields["refuse_if_busy"] = true }
+        return try await request("reload_plugins", fields)
     }
 
     public func reloadSkills() async throws -> [SlashCommand] {
@@ -290,7 +300,7 @@ public func query<S: AsyncSequence & Sendable>(
 func startQuery(
     options: ClaudeAgentOptions, transport: Transport?, afterInitialize: @escaping @Sendable (QueryEngine) async throws -> Void
 ) -> Query {
-    let engine = QueryEngine(transport: transport ?? SubprocessCLITransport(options: options), options: options)
+    let engine = QueryEngine(transport: transport ?? localTransport(options), options: options)
     let query = Query(engine: engine)
     Task {
         do {
