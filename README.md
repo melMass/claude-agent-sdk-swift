@@ -213,7 +213,7 @@ result's `subtype`, `errors`, `apiErrorStatus`, …), `CLIJSONDecodeError`,
 
 ## Parity
 
-Compared with the Python SDK 0.2.202 and the TypeScript SDK 0.3.296, against Claude Code 2.1.355.
+Compared with the Python SDK 0.2.202 and the TypeScript SDK 0.3.355, against Claude Code 2.1.355.
 A daily workflow reads the Python version from the line above and opens an
 issue when a later release changes the SDK's source.
 
@@ -241,22 +241,21 @@ issue when a later release changes the SDK's source.
 | Responses that wait for background agents (`wait_for_background_agents`) | ✓ | (via `Query`) | ✓ `waitsForBackgroundAgents` |
 | Error types (`CLINotFound`, `ProcessError`, `ResultError`, JSON decode) | ✓ | ✓ | ✓ |
 | Session helpers: list, info, messages, subagents, rename, tag, delete, fork | ✓ | ✓ | ✓ |
+| Archiving sessions (`archiveSession`, `unarchiveSession`) | – | ✓ | ✓ |
+| Session stores: mirroring, resume, session helpers, import, conformance checks | ✓ | ✓ | ✓ `sessionStore`, `SessionStore`, `InMemorySessionStore` |
+| Settings and MCP servers sent over stdin (`settingsDelivery`, `mcpServersDelivery`) | – | ✓ | ✓ (off by default: needs Claude Code 2.1.327) |
+| Permission policies per in-process tool | – | ✓ | ✓ `toolPolicies` |
 | Running sessions, resume guard, `resumeCommand`, `writeSession`, change streams | – | – | ✓ |
 | Custom transport | ✓ `Transport` | `spawnClaudeCodeProcess` | ✓ `Transport` |
 
 Not supported, and why:
 
-- **SessionStore** (mirroring transcripts to external storage, store-backed
-  resume and listing, `import_session_to_store`, `InMemorySessionStore`):
-  a subsystem of its own (batched mirroring, temporary config directories,
-  copying credentials out of the Keychain for resume). Local transcripts are
-  fully supported.
 - **`prewarm()` / `startup()` / `WarmQuery`** (TypeScript): a process-pool
   optimisation, not protocol behaviour.
 - **`resolveSettings()`** (TypeScript): reimplements the CLI's settings cascade locally.
 - **`systemPrompt` as an array with a cache boundary** (TypeScript): sent through
   `initialize` rather than argv; use a string, `.custom` or `.preset`.
-- **`toolConfig`, `pluginDelivery: 'initialize'`, per-server `sdkMcpServerConfigs`**
+- **`toolConfig`, `pluginDelivery: 'initialize'`, `sdkMcpServerConfigs` beyond tool policies**
   (TypeScript): undocumented on the wire or tied to `--await-initialize`.
 - **A derived app label** (Python): set `clientApp` yourself; no released Claude Code uses the derived one yet.
 - **`--await-initialize` on every resume** (Python, for its bundled CLI only): this SDK runs the

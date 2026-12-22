@@ -182,10 +182,10 @@ private actor UnreliableStore: SessionStore {
         try await minimal.append(entries, to: key())
 
         func fields(_ info: SDKSessionInfo?) -> [String?] {
-            [info?.summary, info?.customTitle, info?.firstPrompt, info?.cwd, info?.tag, info?.createdAt?.description]
+            [info?.summary, info?.customTitle, info?.firstPrompt, info?.cwd, info?.tag, info?.createdAt.map { "\($0.timeIntervalSince1970)" }]
         }
         let local = fields(getSessionInfo(sessionA, configDirectory: fixture.config.path))
-        #expect(local == ["Generated", "Generated", "First question", directory, "work", "2026-10-01 10:00:00 +0000"])
+        #expect(local == ["Generated", "Generated", "First question", directory, "work", "1790848800.0"])
         #expect(fields(try await listSessions(in: summarizing, directory: directory).first) == local)
         #expect(fields(try await getSessionInfo(sessionA, in: minimal, directory: directory)) == local)
         await #expect(throws: InvalidOptionsError.self) { _ = try await listSessions(in: minimal, directory: directory) }
