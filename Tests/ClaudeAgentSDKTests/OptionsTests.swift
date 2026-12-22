@@ -95,7 +95,7 @@ private func value(after flag: String, in arguments: [String]) -> String? {
         arguments = try options.cliArguments()
         #expect(value(after: "--allowedTools", in: arguments) == "Read,Skill(pdf),Skill(docs:export)")
         #expect(arguments.contains("--setting-sources="))
-        #expect(options.initializeFields()["skills"] == ["pdf", "docs:export"])
+        #expect(try options.initializeFields()["skills"] == ["pdf", "docs:export"])
 
         options.skills = .only(["bad name"])
         #expect(throws: InvalidOptionsError.self) { try options.validate() }
@@ -233,6 +233,43 @@ private func value(after flag: String, in arguments: [String]) -> String? {
         #expect(explicit["filesystem"] == ["disabled": true])
     }
 
+    @Test func deniedPathsAndCredentialsStayDenied() throws {
+        let block = try merged(
+            ["filesystem": ["allowRead": ["/home/me/.ssh/known_hosts", "/home/me/.ssh", "/home/*/.config", "/home/me/.sshx", "/srv/**"]],
+             "credentials": ["envVars": [["name": "TOKEN", "mode": "deny"], ["name": "OTHER", "mode": "mask"]]]],
+            SandboxSettings(
+                filesystem: SandboxFilesystemConfig(denyRead: ["/home/me/.ssh"]),
+                credentials: SandboxCredentialsConfig(envVars: ["TOKEN": .mask()])))
+        #expect(block["filesystem"]?["allowRead"] == ["/home/me/.sshx", "/srv/**"])
+        #expect(block["credentials"]?["envVars"] == [["name": "TOKEN", "mode": "deny"], ["name": "OTHER", "mode": "mask"]])
+    }
+
+    /// Over the CLI's input, settings and servers with secrets stay off the command line.
+    @Test func settingsAndServersCanGoInInitialize() throws {
+        var options = ClaudeAgentOptions()
+        options.settings = .inline(["env": ["TOKEN": "s3cret"]])
+        options.sandbox = SandboxSettings(enabled: true)
+        options.settingsDelivery = .initialize
+        options.mcpServers = ["remote": .http(url: "https://x", headers: ["Auth": "s3cret"]), "here": createSdkMcpServer(name: "here")]
+        options.mcpServersDelivery = .initialize
+        let arguments = try options.cliArguments()
+        #expect(!arguments.contains { $0.contains("s3cret") })
+        #expect(!arguments.contains("--settings"))
+        #expect(arguments.contains("--initialize-fields=settings"))
+        #expect(arguments.filter { $0 == "--await-initialize" }.count == 1)
+        #expect(value(after: "--mcp-config", in: arguments) == #"{"mcpServers":{"here":{"name":"here","type":"sdk"}}}"#)
+        let fields = try options.initializeFields()
+        #expect(fields["settings"] == ["env": ["TOKEN": "s3cret"], "sandbox": ["enabled": true]])
+        #expect(fields["mcpServers"] == ["remote": ["type": "http", "url": "https://x", "headers": ["Auth": "s3cret"]]])
+
+        // A file goes by its path.
+        options.sandbox = nil
+        options.mcpServers = [:]
+        options.settings = .path("/etc/s.json")
+        #expect(value(after: "--settings", in: try options.cliArguments()) == "/etc/s.json")
+        #expect(try !options.cliArguments().contains("--await-initialize"))
+    }
+
     @Test func settingsFilesAreReadFromTheWorkingDirectory() throws {
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("settings-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -338,17 +375,17 @@ private func value(after flag: String, in arguments: [String]) -> String? {
 }
 
 @Suite struct InitializeFieldTests {
-    @Test func agentsPromptFlagsAndTypeScriptFields() {
+    @Test func agentsPromptFlagsAndTypeScriptFields() throws {
         var options = ClaudeAgentOptions()
         options.agents = ["reviewer": AgentDefinition(description: "Reviews", prompt: "Review.", tools: ["Read"], model: "sonnet")]
         options.systemPrompt = .preset(append: "x", excludeDynamicSections: true, snapshot: false)
         options.forwardSubagentText = true
-        #expect(options.initializeFields()["askWhenAutoModeCannotCheck"] == nil)
+        #expect(try options.initializeFields()["askWhenAutoModeCannotCheck"] == nil)
         options.asksWhenAutoModeCannotCheck = true
-        #expect(options.initializeFields()["askWhenAutoModeCannotCheck"] == true)
+        #expect(try options.initializeFields()["askWhenAutoModeCannotCheck"] == true)
         options.title = "My session"
         options.toolAliases = ["Bash": "mcp__ws__bash"]
-        let fields = options.initializeFields()
+        let fields = try options.initializeFields()
         #expect(fields["agents"] == ["reviewer": ["description": "Reviews", "prompt": "Review.", "tools": ["Read"], "model": "sonnet"]])
         #expect(fields["excludeDynamicSections"] == true)
         #expect(fields["systemPromptSnapshot"] == false)

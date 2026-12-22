@@ -135,6 +135,57 @@ struct LiveTests {
         #expect(messages.last?.resultMessage?.result?.lowercased().contains("zeppelin") == true)
     }
 
+    /// The store has the whole session: it resumes after the local transcript is gone.
+    @Test func aSessionResumesFromAStoreAlone() async throws {
+        let store = InMemorySessionStore()
+        var options = Self.options
+        options.sessionStore = store
+        let first = try await collect(query(prompt: "Remember the number 7341. Reply OK.", options: options))
+        let id = try #require(first.last?.resultMessage?.sessionId)
+        try deleteSession(id)
+        #expect(getSessionInfo(id) == nil)
+
+        options.resume = id
+        let second = try await collect(query(prompt: "Which number did I ask you to remember? Digits only.", options: options))
+        #expect(second.last?.resultMessage?.result?.contains("7341") == true)
+        // The second turn was mirrored too, and left nothing in the user's own folder.
+        let stored = try await getSessionMessages(id, in: store, directory: options.cwd)
+        #expect(stored.filter { $0.type == "user" }.count == 2)
+        #expect(getSessionInfo(id) == nil)
+    }
+
+    @Test func settingsAndServersArriveInInitialize() async throws {
+        var options = Self.options
+        options.settings = .inline(["env": ["SDK_LIVE_TEST": "1"]])
+        options.settingsDelivery = .initialize
+        // Never connects; the CLI lists it all the same.
+        options.mcpServers = ["ghost": .stdio(command: "/usr/bin/false")]
+        options.mcpServersDelivery = .initialize
+        let messages = try await collect(query(prompt: "Reply OK.", options: options))
+        sessions.add(messages)
+        let initData = messages.compactMap { if case let .system(system) = $0 { system.initData } else { nil } }.first
+        #expect(initData?.mcpServers.map(\.name) == ["ghost"])
+        #expect(messages.last?.resultMessage?.isError == false)
+    }
+
+    /// The tool is pre-approved, and still asked about.
+    @Test func aToolPolicyAsksEveryTime() async throws {
+        let asked = Locked(0)
+        let secret = tool("secret_word", "Returns today's secret word.", inputSchema: [:]) { _ in .text("zeppelin") }
+        var options = Self.options
+        options.permissionMode = .default
+        options.mcpServers = ["vault": createSdkMcpServer(name: "vault", tools: [secret], toolPolicies: ["secret_word": .alwaysAsk])]
+        options.allowedTools = ["mcp__vault__secret_word"]
+        options.canUseTool = { _, _, _ in
+            asked.withLock { $0 += 1 }
+            return .allow
+        }
+        let messages = try await collect(query(prompt: "Call the secret_word tool and tell me the word.", options: options))
+        sessions.add(messages)
+        #expect(asked.withLock { $0 } == 1)
+        #expect(messages.last?.resultMessage?.result?.lowercased().contains("zeppelin") == true)
+    }
+
     @Test func userPromptSubmitHookAddsContext() async throws {
         var options = Self.options
         options.hooks = [.userPromptSubmit: [HookMatcher { input, _, _ in

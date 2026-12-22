@@ -191,6 +191,34 @@ private func entry(_ type: String, _ uuid: String, parent: String?, _ content: J
         #expect(getSessionInfo(fork.sessionId, configDirectory: config) != nil)
     }
 
+    @Test func archivingLastsUntilTheNextPrompt() throws {
+        let fixture = try SessionFixture()
+        defer { fixture.remove() }
+        let config = fixture.config.path
+        func archived() -> Bool? { listSessions(configDirectory: config).first?.isArchived }
+        let first = entry("user", "u1", parent: nil, "First", session: Self.a)
+        try fixture.write(Self.a, [first])
+        #expect(archived() == nil)
+        try archiveSession(Self.a, configDirectory: config)
+        #expect(archived() == true)
+        let mark = try JSONValue.parse(Data(contentsOf: fixture.project.appendingPathComponent("\(Self.a)/archived.json")))
+        #expect(mark["archived"] == true && mark["at"]?.string != nil)
+
+        // Neither a tool result nor a background report is a prompt.
+        let later: JSONValue = "2099-01-01T00:00:00.000Z"
+        let result = entry("user", "u2", parent: "u1", [["type": "tool_result", "content": "x"]], session: Self.a, extra: ["timestamp": later])
+        let report = entry("user", "u3", parent: "u2", "Done", session: Self.a, extra: ["timestamp": later, "origin": ["kind": "task-notification"]])
+        try fixture.write(Self.a, [first, result, report])
+        #expect(archived() == true)
+        try fixture.write(Self.a, [first, entry("user", "u4", parent: "u1", "More", session: Self.a, extra: ["timestamp": later])])
+        #expect(archived() == false)
+
+        try fixture.write(Self.a, [first])
+        try unarchiveSession(Self.a, configDirectory: config)
+        #expect(archived() == false)
+        #expect(throws: SessionNotFoundError.self) { try archiveSession(Self.b, configDirectory: config) }
+    }
+
     @Test func forkingUpToAMessageCutsTheCopy() throws {
         let fixture = try SessionFixture()
         defer { fixture.remove() }

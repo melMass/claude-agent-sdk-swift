@@ -334,6 +334,29 @@ import Testing
         await #expect(throws: CLIConnectionError.self) { try await connect(["hook_on_failure_supported": true, "hooks_applied": false]) }
     }
 
+    /// Settings can carry permission rules: a session must not run without them.
+    @Test func settingsAndServersSentAtInitializeNeedAConfirmation() async throws {
+        func connect(_ response: JSONValue, _ configure: (inout ClaudeAgentOptions) -> Void) async throws {
+            let fake = try FakeCLI(Steps.initialize(response: response), configure: configure)
+            let client = ClaudeSDKClient(options: fake.options)
+            try await client.connect()
+            await client.disconnect()
+        }
+        let settings: (inout ClaudeAgentOptions) -> Void = {
+            $0.settings = .inline(["model": "haiku"])
+            $0.settingsDelivery = .initialize
+        }
+        try await connect(["settings_applied": true], settings)
+        await #expect(throws: CLIConnectionError.self) { try await connect(["settings_applied": false], settings) }
+        await #expect(throws: CLIConnectionError.self) { try await connect([:], settings) }
+        let servers: (inout ClaudeAgentOptions) -> Void = {
+            $0.mcpServers = ["x": .stdio(command: "x")]
+            $0.mcpServersDelivery = .initialize
+        }
+        try await connect(["mcp_servers_applied": true], servers)
+        await #expect(throws: CLIConnectionError.self) { try await connect([:], servers) }
+    }
+
     @Test func autoModeCallsNobodyCheckedAreMarked() {
         #expect(ToolPermissionContext(request: ["auto_mode_unchecked": true], requestId: "1").autoModeUnchecked)
         #expect(!ToolPermissionContext(request: [:], requestId: "1").autoModeUnchecked)
