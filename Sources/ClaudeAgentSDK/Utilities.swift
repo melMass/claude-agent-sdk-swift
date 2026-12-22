@@ -37,4 +37,4 @@ func logWarning(_ message: String) {
 }
 
 /// The SDK's version, sent to the CLI as `CLAUDE_AGENT_SDK_VERSION`.
-public let claudeAgentSDKVersion = "0.1.0"
+public let claudeAgentSDKVersion = "0.2.0"

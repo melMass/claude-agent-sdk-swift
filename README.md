@@ -32,7 +32,7 @@ lives elsewhere.
 ```swift
 // Package.swift
 dependencies: [
-    .package(url: "https://github.com/melmass/claude-agent-sdk-swift.git", from: "0.1.0"),
+    .package(url: "https://github.com/melmass/claude-agent-sdk-swift.git", from: "0.2.0"),
 ],
 targets: [
     .target(name: "MyAgent", dependencies: [.product(name: "ClaudeAgentSDK", package: "claude-agent-sdk-swift")]),
