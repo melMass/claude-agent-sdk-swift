@@ -29,11 +29,11 @@ public final class Query: AsyncSequence, Sendable {
     }
 
     public func makeAsyncIterator() -> AsyncIterator {
-        AsyncIterator(owner: self, messages: MessageStream(channel: engine.channel, stopsAtResult: false).makeAsyncIterator())
+        AsyncIterator(owner: self, messages: messages.makeAsyncIterator())
     }
 
     /// The messages, read from where the last reader stopped.
-    public var messages: MessageStream { MessageStream(channel: engine.channel, stopsAtResult: false) }
+    public var messages: MessageStream { MessageStream(channel: engine.channel, end: .session) }
 
     /// Stops the CLI and everything serving it. Messages already received stay readable.
     public func close() async {
@@ -55,6 +55,7 @@ public final class Query: AsyncSequence, Sendable {
     ///   that advertise `interrupt_receipt_v1`; nil on older ones.
     @discardableResult
     public func interrupt(cancelQueued: Bool = false) async throws -> InterruptReceipt? {
+        engine.tracker?.noteInterrupt()
         let response = try await request("interrupt", cancelQueued ? ["cancel_queued": true] : [:])
         guard let stillQueued = response["still_queued"]?.array else { return nil }
         return InterruptReceipt(
@@ -91,8 +92,16 @@ public final class Query: AsyncSequence, Sendable {
 
     // MARK: Session settings
 
-    public func setPermissionMode(_ mode: PermissionMode) async throws {
-        _ = try await request("set_permission_mode", ["mode": .string(mode.rawValue)])
+    /// Switches the permission mode.
+    ///
+    /// - Returns: The mode now in effect, or nil when the CLI did not say. It
+    ///   can differ from `mode` when another change was still being applied, so
+    ///   keep this one.
+    @discardableResult
+    public func setPermissionMode(_ mode: PermissionMode) async throws -> PermissionMode? {
+        let current = try await request("set_permission_mode", ["mode": .string(mode.rawValue)])["mode"]?.string
+        // `manual` is the CLI's alias for `default`.
+        return current.map { $0 == "manual" ? .default : PermissionMode(rawValue: $0) }
     }
 
     /// Switches the model for the next turns; nil returns to the default.

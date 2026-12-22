@@ -98,6 +98,11 @@ public struct HookInput: Sendable {
     public var stopHookActive: Bool? { raw["stop_hook_active"]?.bool }
     public var lastAssistantMessage: String? { raw["last_assistant_message"]?.string }
     public var agentTranscriptPath: String? { raw["agent_transcript_path"]?.string }
+    /// Background work in flight (Stop, SubagentStop): `id`, `type`, `status`,
+    /// `description` and, by type, `command`, `agent_type`, `server`, `tool` or `name`.
+    public var backgroundTasks: [JSONValue] { raw["background_tasks"]?.array ?? [] }
+    /// Scheduled wakeups of this session (Stop, SubagentStop): `id`, `schedule`, `recurring`, `prompt`.
+    public var sessionCrons: [JSONValue] { raw["session_crons"]?.array ?? [] }
 
     // PreCompact
     /// `manual` or `auto`.
@@ -138,7 +143,15 @@ public enum HookSpecificOutput: Sendable, Hashable {
     case postToolUseFailure(additionalContext: String? = nil)
     /// Adds context to the prompt, or sets the session title.
     case userPromptSubmit(additionalContext: String? = nil, sessionTitle: String? = nil, suppressOriginalPrompt: Bool? = nil)
-    case sessionStart(additionalContext: String? = nil, initialUserMessage: String? = nil, sessionTitle: String? = nil)
+    /// Adds context to a slash command's expanded prompt; `suppressOriginalPrompt`
+    /// leaves the prompt out of the message shown when the hook blocks it.
+    case userPromptExpansion(additionalContext: String? = nil, suppressOriginalPrompt: Bool? = nil)
+    /// Prepares a session. `watchPaths` are absolute paths to raise
+    /// FileChanged events for; `reloadSkills` rescans the skill directories
+    /// afterwards, for skills the hook installed.
+    case sessionStart(
+        additionalContext: String? = nil, initialUserMessage: String? = nil, sessionTitle: String? = nil,
+        watchPaths: [String]? = nil, reloadSkills: Bool? = nil)
     case notification(additionalContext: String? = nil)
     case subagentStart(additionalContext: String? = nil)
     /// Answers a permission request: `decision` is the CLI's permission decision object.
@@ -146,6 +159,24 @@ public enum HookSpecificOutput: Sendable, Hashable {
     case stop(additionalContext: String? = nil)
     case subagentStop(additionalContext: String? = nil)
     case postToolBatch(additionalContext: String? = nil)
+    /// `retry` tells the model it may try the denied call again.
+    case permissionDenied(retry: Bool? = nil)
+    /// Allows or cancels a model switch; `ask` is a refusal outside an interactive session.
+    case preModelSwitch(permissionDecision: HookPermissionDecision? = nil, permissionDecisionReason: String? = nil)
+    /// Adds context to the next request, which the new model serves.
+    case postModelSwitch(additionalContext: String? = nil)
+    /// Answers an MCP elicitation.
+    case elicitation(ElicitationResult)
+    /// Replaces the answer to an elicitation before the MCP server gets it.
+    case elicitationResult(ElicitationResult)
+    /// Replaces the absolute paths watched for FileChanged events.
+    case cwdChanged(watchPaths: [String]? = nil)
+    /// Replaces the absolute paths watched for FileChanged events.
+    case fileChanged(watchPaths: [String]? = nil)
+    /// The absolute path of the worktree the hook created.
+    case worktreeCreate(worktreePath: String)
+    /// Text shown in place of the message; the stored message and what the model sees stay as they are.
+    case messageDisplay(displayContent: String? = nil)
     /// Any other event's output, given as the whole `hookSpecificOutput` object.
     case custom(JSONValue)
 
@@ -172,11 +203,17 @@ public enum HookSpecificOutput: Sendable, Hashable {
             object.set("additionalContext", additionalContext.map(JSONValue.string))
             object.set("sessionTitle", sessionTitle.map(JSONValue.string))
             object.set("suppressOriginalPrompt", suppressOriginalPrompt.map(JSONValue.bool))
-        case let .sessionStart(additionalContext, initialUserMessage, sessionTitle):
+        case let .userPromptExpansion(additionalContext, suppressOriginalPrompt):
+            event("UserPromptExpansion")
+            object.set("additionalContext", additionalContext.map(JSONValue.string))
+            object.set("suppressOriginalPrompt", suppressOriginalPrompt.map(JSONValue.bool))
+        case let .sessionStart(additionalContext, initialUserMessage, sessionTitle, watchPaths, reloadSkills):
             event("SessionStart")
             object.set("additionalContext", additionalContext.map(JSONValue.string))
             object.set("initialUserMessage", initialUserMessage.map(JSONValue.string))
             object.set("sessionTitle", sessionTitle.map(JSONValue.string))
+            object.set("watchPaths", watchPaths.map(JSONValue.init))
+            object.set("reloadSkills", reloadSkills.map(JSONValue.bool))
         case let .notification(additionalContext):
             event("Notification")
             object.set("additionalContext", additionalContext.map(JSONValue.string))
@@ -195,6 +232,34 @@ public enum HookSpecificOutput: Sendable, Hashable {
         case let .postToolBatch(additionalContext):
             event("PostToolBatch")
             object.set("additionalContext", additionalContext.map(JSONValue.string))
+        case let .permissionDenied(retry):
+            event("PermissionDenied")
+            object.set("retry", retry.map(JSONValue.bool))
+        case let .preModelSwitch(decision, reason):
+            event("PreModelSwitch")
+            object.set("permissionDecision", decision.map { .string($0.rawValue) })
+            object.set("permissionDecisionReason", reason.map(JSONValue.string))
+        case let .postModelSwitch(additionalContext):
+            event("PostModelSwitch")
+            object.set("additionalContext", additionalContext.map(JSONValue.string))
+        case let .elicitation(result):
+            object = result.json.object ?? [:]
+            event("Elicitation")
+        case let .elicitationResult(result):
+            object = result.json.object ?? [:]
+            event("ElicitationResult")
+        case let .cwdChanged(watchPaths):
+            event("CwdChanged")
+            object.set("watchPaths", watchPaths.map(JSONValue.init))
+        case let .fileChanged(watchPaths):
+            event("FileChanged")
+            object.set("watchPaths", watchPaths.map(JSONValue.init))
+        case let .worktreeCreate(worktreePath):
+            event("WorktreeCreate")
+            object["worktreePath"] = .string(worktreePath)
+        case let .messageDisplay(displayContent):
+            event("MessageDisplay")
+            object.set("displayContent", displayContent.map(JSONValue.string))
         case let .custom(value):
             return value
         }
@@ -275,6 +340,17 @@ public struct HookOutput: Sendable, Hashable {
 public typealias HookCallback = @Sendable (_ input: HookInput, _ toolUseId: String?, _ context: HookContext) async throws
     -> HookOutput
 
+/// What a hook that fails does to the action it was asked about. A hook fails
+/// when it throws or returns a value the CLI rejects.
+public enum HookFailurePolicy: String, Sendable, Hashable {
+    /// The failure counts as no decision.
+    case `continue`
+    /// The action is blocked. Stop, SubagentStop, TaskCompleted and
+    /// TeammateIdle hooks ignore this, and a PermissionRequest hook blocks
+    /// only if it fails before ``ClaudeAgentOptions/canUseTool`` answers.
+    case block
+}
+
 /// Hooks for one event, filtered by a matcher.
 public struct HookMatcher: Sendable {
     /// Which calls the hooks see, in Claude Code's hook matcher syntax: for
@@ -283,14 +359,22 @@ public struct HookMatcher: Sendable {
     public var hooks: [HookCallback]
     /// Time limit for each hook of this matcher, in seconds (the CLI's default is 60).
     public var timeout: TimeInterval?
+    /// What happens when one of the hooks fails; nil is the CLI's default, `continue`.
+    /// With `block`, starting a session throws a ``CLIConnectionError`` when the CLI is too old to honour it.
+    public var onFailure: HookFailurePolicy?
 
-    public init(matcher: String? = nil, timeout: TimeInterval? = nil, hooks: [HookCallback]) {
+    public init(
+        matcher: String? = nil, timeout: TimeInterval? = nil, onFailure: HookFailurePolicy? = nil, hooks: [HookCallback]
+    ) {
         self.matcher = matcher
         self.hooks = hooks
         self.timeout = timeout
+        self.onFailure = onFailure
     }
 
-    public init(matcher: String? = nil, timeout: TimeInterval? = nil, _ hook: @escaping HookCallback) {
-        self.init(matcher: matcher, timeout: timeout, hooks: [hook])
+    public init(
+        matcher: String? = nil, timeout: TimeInterval? = nil, onFailure: HookFailurePolicy? = nil, _ hook: @escaping HookCallback
+    ) {
+        self.init(matcher: matcher, timeout: timeout, onFailure: onFailure, hooks: [hook])
     }
 }

@@ -34,14 +34,19 @@ enum SessionFiles {
     /// letters and digits becomes `-` (as the CLI's JavaScript does); long
     /// names are cut and suffixed with a hash.
     static func sanitize(_ path: String) -> String {
-        let sanitized = String(path.utf16.map { unit -> Character in
+        let sanitized = fullSanitize(path)
+        guard sanitized.count > maxSanitizedLength else { return sanitized }
+        return "\(sanitized.prefix(maxSanitizedLength))-\(simpleHash(path))"
+    }
+
+    /// ``sanitize(_:)`` before long names are cut.
+    private static func fullSanitize(_ path: String) -> String {
+        String(path.utf16.map { unit -> Character in
             switch unit {
             case 0x30...0x39, 0x41...0x5A, 0x61...0x7A: Character(Unicode.Scalar(UInt8(unit)))
             default: "-"
             }
         })
-        guard sanitized.count > maxSanitizedLength else { return sanitized }
-        return "\(sanitized.prefix(maxSanitizedLength))-\(simpleHash(path))"
     }
 
     /// The real path, NFC-normalized (sessions are filed under `/private/var/…`, not `/var/…`).
@@ -58,7 +63,11 @@ enum SessionFiles {
         return entries.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
     }
 
-    /// The project folder for a directory, tolerating a different hash suffix on long paths.
+    /// The project folder for a directory.
+    ///
+    /// Older CLI builds hashed long paths differently, so a long path also
+    /// matches a folder with the same 200-character prefix. Two long paths can
+    /// share that prefix: such a folder counts only if a session in it records this path.
     static func findProjectDirectory(for path: String, configDirectory: String?) -> URL? {
         let projects = projectsDirectory(configDirectory)
         let sanitized = sanitize(path)
@@ -67,7 +76,41 @@ enum SessionFiles {
         if FileManager.default.fileExists(atPath: exact.path, isDirectory: &isDirectory), isDirectory.boolValue { return exact }
         guard sanitized.count > maxSanitizedLength else { return nil }
         let prefix = String(sanitized.prefix(maxSanitizedLength)) + "-"
-        return directories(in: projects).first { $0.lastPathComponent.hasPrefix(prefix) }
+        let wanted = fullSanitize(path)
+        return directories(in: projects)
+            .filter { $0.lastPathComponent.hasPrefix(prefix) }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+            .first { folder in
+                let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+                return files.contains { file in
+                    guard file.pathExtension == "jsonl", let recorded = recordedProjectPath(file) else { return false }
+                    return fullSanitize(recorded.precomposedStringWithCanonicalMapping) == wanted
+                }
+            }
+    }
+
+    /// The directory a transcript was filed under, when it says: the last
+    /// `relocated` stamp (the CLI's /cd keeps the original `cwd` on earlier
+    /// entries), else the first entry's `cwd`. Lines are parsed so that the
+    /// same keys nested in tool payloads do not count.
+    private static func recordedProjectPath(_ file: URL) -> String? {
+        guard let lite = readLite(file) else { return nil }
+        for line in lite.tail.split(separator: "\n").reversed() where line.contains("\"relocatedCwd\"") {
+            if let entry = try? JSONValue.parse(String(line)), entry["type"] == "relocated", let cwd = entry["relocatedCwd"]?.string {
+                return cwd
+            }
+        }
+        // The whole file, not its head: a long first prompt can push the first `cwd` past it.
+        guard let data = try? Data(contentsOf: file, options: .mappedIfSafe) else { return nil }
+        let key = Data("\"cwd\"".utf8)
+        var start = data.startIndex
+        while start < data.endIndex {
+            let end = data[start...].firstIndex(of: 0x0A) ?? data.endIndex
+            let line = data[start..<end]
+            if line.range(of: key) != nil, let cwd = (try? JSONValue.parse(Data(line)))?["cwd"]?.string { return cwd }
+            start = end < data.endIndex ? data.index(after: end) : end
+        }
+        return nil
     }
 
     /// The worktree paths of the git repository holding `path`; empty outside one.

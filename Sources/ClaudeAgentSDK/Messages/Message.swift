@@ -116,6 +116,11 @@ public struct AssistantMessage: Sendable {
     public var stopReason: String?
     public var sessionId: String?
     public var uuid: String?
+    /// The `uuid` of the prompt this turn answers (see ``ResultMessage/userMessageUuid``).
+    /// Set on the first main-thread message after that value is set or changes.
+    public var userMessageUuid: String?
+    /// The `uuid`s of the prompts this turn has taken in so far.
+    public var userMessageUuids: [String]?
     public var raw: JSONValue
 
     init?(json: JSONValue) {
@@ -129,6 +134,8 @@ public struct AssistantMessage: Sendable {
         stopReason = message["stop_reason"]?.string
         sessionId = json["session_id"]?.string
         uuid = json["uuid"]?.string
+        userMessageUuid = json["user_message_uuid"]?.string
+        userMessageUuids = json["user_message_uuids"]?.array?.compactMap(\.string)
         raw = json
     }
 
@@ -199,7 +206,16 @@ public struct SystemInit: Sendable {
     /// Protocol capabilities for feature detection, e.g. `interrupt_receipt_v1`.
     public var capabilities: [String] { data["capabilities"]?.array?.compactMap(\.string) ?? [] }
     public var plugins: [JSONValue] { data["plugins"]?.array ?? [] }
+    /// Plugins that failed to load: `plugin`, `type`, `message` and sometimes `path`.
+    /// Older CLIs never report them.
+    public var pluginErrors: [JSONValue] { data["plugin_errors"]?.array ?? [] }
+    /// The ``slashCommands`` whose interface needs the local terminal, e.g. `exit`.
+    public var terminalSlashCommands: [String] { data["terminal_slash_commands"]?.array?.compactMap(\.string) ?? [] }
+    public var betas: [String] { data["betas"]?.array?.compactMap(\.string) ?? [] }
+    /// `off`, `cooldown` or `on`.
     public var fastModeState: String? { data["fast_mode_state"]?.string }
+    /// What blocks fast mode, when something does, e.g. `extra_usage_disabled`.
+    public var fastModeDisabledReason: String? { data["fast_mode_disabled_reason"]?.string }
 }
 
 /// A background task's lifecycle message.
@@ -299,8 +315,19 @@ public struct ResultMessage: Sendable {
     public var uuid: String?
     /// Why the loop ended: `completed`, `max_turns`, `aborted_streaming`, `aborted_tools`, …
     public var terminalReason: String?
-    /// The origin of the message that started the turn; nil or `human` for your own prompts.
+    /// The origin of the message that started the turn; nil or `human` for
+    /// your own prompts. A prompt sent while the CLI runs a turn of its own
+    /// can be answered inside that turn, whose origin the result then carries:
+    /// match prompts with ``userMessageUuids`` instead.
     public var origin: JSONValue?
+    /// The `uuid` of the prompt that started this turn (the last one, if
+    /// several were merged). Only prompts sent with a `uuid` count (see
+    /// ``UserInputMessage/init(_:sessionId:uuid:)``); use a new one for each.
+    /// Set on error results too.
+    public var userMessageUuid: String?
+    /// The `uuid`s of every prompt this turn took in, in order (at most 64).
+    /// Nil on older CLIs, which report only ``userMessageUuid``.
+    public var userMessageUuids: [String]?
     public var raw: JSONValue
 
     init(json: JSONValue) {
@@ -325,6 +352,8 @@ public struct ResultMessage: Sendable {
         uuid = json["uuid"]?.string
         terminalReason = json["terminal_reason"]?.string
         origin = json["origin"]?.nonNull
+        userMessageUuid = json["user_message_uuid"]?.string
+        userMessageUuids = json["user_message_uuids"]?.array?.compactMap(\.string)
         raw = json
     }
 }
@@ -336,6 +365,11 @@ public struct StreamEvent: Sendable {
     /// `message_start`, `content_block_delta`, … as the API sends it.
     public var event: JSONValue
     public var parentToolUseId: String?
+    /// The `uuid` of the prompt this turn answers (see ``ResultMessage/userMessageUuid``).
+    /// Set on the first main-thread event after that value is set or changes.
+    public var userMessageUuid: String?
+    /// The `uuid`s of the prompts this turn has taken in so far.
+    public var userMessageUuids: [String]?
     public var raw: JSONValue
 
     init(json: JSONValue) {
@@ -343,6 +377,8 @@ public struct StreamEvent: Sendable {
         sessionId = json["session_id"]?.string ?? ""
         event = json["event"] ?? .null
         parentToolUseId = json["parent_tool_use_id"]?.string
+        userMessageUuid = json["user_message_uuid"]?.string
+        userMessageUuids = json["user_message_uuids"]?.array?.compactMap(\.string)
         raw = json
     }
 

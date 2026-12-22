@@ -51,7 +51,9 @@ public final class ClaudeSDKClient: Sendable {
     private func connect(afterInitialize: @escaping @Sendable (QueryEngine) async throws -> Void) async throws {
         if state.withLock({ $0 }) != nil { await disconnect() }
         try options.validate()
-        let engine = QueryEngine(transport: customTransport ?? SubprocessCLITransport(options: options), options: options)
+        let engine = QueryEngine(
+            transport: customTransport ?? SubprocessCLITransport(options: options), options: options,
+            readsUntilIdle: options.waitsForBackgroundAgents)
         let query = Query(engine: engine)
         state.withLock { $0 = query }
         do {
@@ -86,12 +88,16 @@ public final class ClaudeSDKClient: Sendable {
 
     /// Every message from now on, across turns, until the session ends.
     public func receiveMessages() throws -> MessageStream {
-        MessageStream(channel: try session.engine.channel, stopsAtResult: false)
+        try session.messages
     }
 
-    /// The messages of the current turn, up to and including its ``ResultMessage``.
+    /// The messages of the current turn, up to and including its
+    /// ``ResultMessage``. With ``ClaudeAgentOptions/waitsForBackgroundAgents``
+    /// it goes on through the turns that background subagents bring, until
+    /// the CLI is idle.
     public func receiveResponse() throws -> MessageStream {
-        MessageStream(channel: try session.engine.channel, stopsAtResult: true)
+        let engine = try session.engine
+        return MessageStream(channel: engine.channel, end: engine.tracker.map { .idle($0) } ?? .result)
     }
 
     /// Interrupts the turn in progress; it still ends with a `result`.
@@ -100,7 +106,10 @@ public final class ClaudeSDKClient: Sendable {
         try await session.interrupt(cancelQueued: cancelQueued)
     }
 
-    public func setPermissionMode(_ mode: PermissionMode) async throws {
+    /// Switches the permission mode; returns the mode now in effect, or nil
+    /// when the CLI did not say (see ``Query/setPermissionMode(_:)``).
+    @discardableResult
+    public func setPermissionMode(_ mode: PermissionMode) async throws -> PermissionMode? {
         try await session.setPermissionMode(mode)
     }
 
@@ -142,7 +151,8 @@ public final class ClaudeSDKClient: Sendable {
     }
 
     /// Ends the session: closes the CLI's input, gives it a few seconds to
-    /// save the session, then stops it.
+    /// save the session, then stops it. Work still running is then lost; see
+    /// ``ClaudeAgentOptions/waitsForBackgroundAgents`` to let subagents finish first.
     public func disconnect() async {
         let query = state.withLock { state -> Query? in
             defer { state = nil }

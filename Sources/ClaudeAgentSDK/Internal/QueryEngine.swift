@@ -14,7 +14,10 @@ actor QueryEngine {
 
     let transport: Transport
     let options: ClaudeAgentOptions
-    nonisolated let channel = MessageChannel()
+    nonisolated let channel: MessageChannel
+    /// Set when responses are read until the CLI is idle: prompts then get a
+    /// `uuid`, and the CLI's host-only session-state frames go on the channel.
+    nonisolated let tracker: ResponseTracker?
     /// Resolved with the CLI's answer to `initialize`.
     nonisolated let initialization = Promise<JSONValue>()
 
@@ -33,6 +36,9 @@ actor QueryEngine {
     private var runFinal = false
     private var runEndWaiters: [CheckedContinuation<Void, Never>] = []
     private var resultReceived = false
+    /// A prompt sequence ended with no prompt while the CLI ran something of
+    /// its own: `idle` then ends the run even without a result.
+    private var waitsWithoutPrompt = false
     private var sessionState: String?
     private var turnInProgress = false
     private var inflightTasks: Set<String> = []
@@ -43,7 +49,10 @@ actor QueryEngine {
     /// the expected end of a failed run, reported as a ``ResultError``.
     private var lastErrorResult: JSONValue?
 
-    init(transport: Transport, options: ClaudeAgentOptions) {
+    /// The CLI's answer to `initialize`, for the state it reports there.
+    private var initializeResponse: JSONValue = [:]
+
+    init(transport: Transport, options: ClaudeAgentOptions, readsUntilIdle: Bool = false) {
         self.transport = transport
         self.options = options
         var bridges: [String: SdkMcpBridge] = [:]
@@ -53,7 +62,10 @@ actor QueryEngine {
         self.bridges = bridges
         let raw = options.env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"]
             ?? ProcessInfo.processInfo.environment["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"]
-        runEndCeilingMs = raw.flatMap(Int.init).flatMap { $0 >= 0 ? $0 : nil } ?? Self.defaultRunEndCeilingMs
+        let ceilingMs = raw.flatMap(Int.init).flatMap { $0 >= 0 ? $0 : nil } ?? Self.defaultRunEndCeilingMs
+        runEndCeilingMs = ceilingMs
+        tracker = readsUntilIdle ? ResponseTracker(ceilingMs: ceilingMs) : nil
+        channel = MessageChannel(tracker: tracker)
     }
 
     /// The `initialize` timeout: `CLAUDE_CODE_STREAM_CLOSE_TIMEOUT` (ms), at least 60 s.
@@ -93,11 +105,30 @@ actor QueryEngine {
         fields["hooks"] = registerHooks()
         do {
             let response = try await request("initialize", fields, timeout: Self.initializeTimeout)
+            try requireBlockingHooks(response)
+            initializeResponse = response
             initialization.succeed(response)
             return response
         } catch {
             initialization.fail(error)
             throw error
+        }
+    }
+
+    /// Throws when a hook must block on failure and the CLI would not do so:
+    /// one that predates `onFailure` drops the field and answers normally, and
+    /// a process that was already running registers no hooks.
+    private func requireBlockingHooks(_ response: JSONValue) throws {
+        guard options.hooks.values.joined().contains(where: { $0.onFailure == .block }) else { return }
+        guard response["hook_on_failure_supported"]?.bool == true else {
+            throw CLIConnectionError(
+                "This Claude Code does not support onFailure on hook matchers, so a hook that fails would not block. "
+                    + "Update Claude Code, or remove onFailure: .block from your hooks.")
+        }
+        guard response["hooks_applied"]?.bool != false else {
+            throw CLIConnectionError(
+                "This session was already running and did not register your hooks, so a hook with onFailure: .block would never run. "
+                    + "Start a new session, or remove onFailure: .block from your hooks.")
         }
     }
 
@@ -125,6 +156,7 @@ actor QueryEngine {
                 }
                 var entry: [String: JSONValue] = ["matcher": JSONValue(matcher.matcher), "hookCallbackIds": .array(ids)]
                 entry.set("timeout", matcher.timeout.map { $0.rounded() == $0 ? .int(Int($0)) : .double($0) })
+                entry.set("onFailure", matcher.onFailure.map { .string($0.rawValue) })
                 return .object(entry)
             })
         }
@@ -159,7 +191,13 @@ actor QueryEngine {
 
     /// Writes a user message.
     func send(_ message: UserInputMessage, sessionId: String) async throws {
-        try await write(message.frame(sessionId: sessionId, verbatim: options.verbatimPrompts))
+        var frame = message.frame(sessionId: sessionId, verbatim: options.verbatimPrompts)
+        if let tracker {
+            frame = tracker.track(frame)
+            // A response read past its result ends before the new prompt's turn.
+            channel.wake()
+        }
+        try await write(frame)
     }
 
     /// Writes a one-shot prompt, then closes the input once the run is over.
@@ -169,7 +207,9 @@ actor QueryEngine {
     }
 
     /// Writes each message of `messages` as it comes, then closes the input
-    /// once the last prompt's run is over.
+    /// once the last prompt's run is over. With no prompt written, it closes
+    /// at once unless the CLI reports a run of its own, such as a deferred
+    /// tool call it reruns on a resume.
     nonisolated func streamInput<S: AsyncSequence & Sendable>(_ messages: S, sessionId: String) async
     where S.Element == UserInputMessage {
         var written = 0
@@ -183,11 +223,23 @@ actor QueryEngine {
         } catch {
             // A failing prompt sequence still ends the input, or the CLI would wait forever.
         }
-        if written > 0 {
+        var waits = written > 0
+        if !waits { waits = await waitsForReportedRun() }
+        if waits {
             await waitForRunEndAndCloseInput()
         } else {
             await finishInput()
         }
+    }
+
+    /// Whether the CLI reports a run under way, which then has to end before
+    /// its input closes. Until a session-state frame has been read, the
+    /// answer to `initialize` decides.
+    private func waitsForReportedRun() -> Bool {
+        let state = sessionState ?? initializeResponse["session_state"]?.string
+        waitsWithoutPrompt = state == "running" || state == "requires_action"
+            || (sessionState == nil && initializeResponse["resumes_deferred_tool"]?.bool == true)
+        return waitsWithoutPrompt
     }
 
     /// Starts reading `messages` into the CLI in the background.
@@ -308,11 +360,15 @@ actor QueryEngine {
         if type == "system" {
             let hadTasks = !inflightTasks.isEmpty
             trackTaskLifecycle(frame)
+            tracker?.setAgentsRunning(!inflightTasks.isEmpty)
             if hadTasks, inflightTasks.isEmpty { rearmCeilingBetweenTurns() }
             if frame["subtype"]?.string == "session_state_changed" {
                 onSessionState(frame["state"]?.string)
                 // Asked for by this SDK (CLAUDE_CODE_SDK_READS_SESSION_STATE), not by the caller.
-                if frame["sdk_host_only"]?.bool == true { return }
+                if frame["sdk_host_only"]?.bool == true {
+                    if tracker != nil { channel.push(Message(json: frame)) }
+                    return
+                }
             }
         }
 
@@ -382,8 +438,8 @@ actor QueryEngine {
             guard let canUseTool = options.canUseTool else { throw HandlerError("canUseTool callback is not provided") }
             let input = request["input"] ?? [:]
             let context = ToolPermissionContext(request: request, requestId: id)
-            let result = try await canUseTool(request["tool_name"]?.string ?? "", input, context)
-            return result.json(originalInput: input)
+            let toolName = request["tool_name"]?.string ?? ""
+            return try await canUseTool(toolName, input, context).json(toolName: toolName, originalInput: input)
 
         case "hook_callback":
             let callbackId = request["callback_id"]?.string ?? ""
@@ -441,7 +497,7 @@ actor QueryEngine {
     private func onSessionState(_ state: String?) {
         sessionState = state
         if state == "idle" {
-            if resultReceived { maybeEndRun() }
+            if resultReceived || waitsWithoutPrompt { maybeEndRun() }
             return
         }
         // Work taken up after the run ended (a finished background task woke the session).
